@@ -4,7 +4,7 @@ A simulated device that stores voice clips in littlefs and calls you to play one
 process running FreeRTOS tasks, with a UART command line. The cellular module and the phone at the other end are a
 separate process, so you can answer, listen and hang up.
 
-Branches: `main` has the first POC with a packed clip library, `littlefs` the storage work, `simulator` this version.
+Branches: `littlefs` is this version. `main` has the first POC, with a packed clip library and no simulator.
 
 ## Start
 
