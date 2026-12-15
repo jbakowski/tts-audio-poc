@@ -1,0 +1,3 @@
+littlefs v2.11.3, commit 6cb4e86540eca0d9ba62500a298385c9d863c8be, on-disk format 2.1
+https://github.com/littlefs-project/littlefs
+Unmodified: lfs.c, lfs.h, lfs_util.c, lfs_util.h

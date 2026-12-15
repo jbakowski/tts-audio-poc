@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Stand-in for the configuration app: turn ordinary audio files into a library image.
+"""Stand-in for the configuration app: turn ordinary audio files into clip files and a littlefs image.
 
 Clips are named <category>_<id>_<anything>.<ext>, e.g. B_002_building-two.mp3.
-Any format ffmpeg can read is accepted.
+Any format ffmpeg can read is accepted. OUTPUT/audio/<category>/<id>.ima are the clip files, and
+OUTPUT.lfs is a littlefs image of them for production or first-time programming.
 """
-import argparse, re, struct, subprocess, sys, zlib
+import argparse, re, shutil, struct, subprocess, sys, zlib
 from pathlib import Path
 import numpy as np
 
@@ -12,6 +13,8 @@ RATE, FRAME = 16000, 320
 LIMIT_S = {"A": 4.0, "B": 4.0, "C": 20.0}
 SPEECH_DBFS, PEAK_DBFS, GAP_MS = -20.0, -1.0, 200
 CODECS = {"pcm": 0, "ima": 1}
+# The partition, as in src/clip_store.h. Block size, name length and on-disk format must match.
+BLOCK_SIZE, BLOCK_COUNT, NAME_MAX, DISK_VERSION = 4096, 15 * 256, 31, (2, 1)
 STEP = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80,
         88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598,
         658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
@@ -71,6 +74,21 @@ def ima_encode(pcm):
     return bytes(out)
 
 
+def clip_file(data, codec, frames, gap_ms):
+    head = struct.pack("<IBBHI", 0x50494C43, 1, codec, gap_ms, frames)
+    return head + struct.pack("<I", zlib.crc32(data, zlib.crc32(head))) + data
+
+
+def build_image(root, image):
+    """littlefs-python's own command, so any machine with the package can do this step."""
+    from littlefs import lfs
+    if tuple(lfs.__LFS_DISK_VERSION__) != DISK_VERSION:
+        sys.exit(f"littlefs-python writes on-disk format {lfs.__LFS_DISK_VERSION__}, the firmware expects {DISK_VERSION}")
+    subprocess.run([sys.executable, "-m", "littlefs", "create", str(root), str(image), "--block-size", str(BLOCK_SIZE),
+                    "--block-count", str(BLOCK_COUNT), "--name-max", str(NAME_MAX), "--compact", "--no-pad"],
+                   check=True, stdout=subprocess.DEVNULL)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("clips", type=Path)
@@ -79,7 +97,7 @@ def main():
     ap.add_argument("--gap-ms", type=int, default=GAP_MS)
     a = ap.parse_args()
 
-    entries, audio, seen, failed = [], bytearray(), {}, 0
+    files, seen, failed = {}, {}, 0
     print(f"{'clip':34} {'level':>7} {'gain':>7} {'length':>8}")
     for path in sorted(p for p in a.clips.iterdir() if p.is_file() and not p.name.startswith(".")):
         try:
@@ -96,18 +114,19 @@ def main():
             failed += 1
             continue
         seen[key] = path.name
-        entries.append(struct.pack("<BBHIHHI", ord(key[0]), 0, key[1], len(audio), len(pcm) // FRAME, a.gap_ms,
-                                   zlib.crc32(data)))
-        audio += data
+        files[f"audio/{key[0]}/{key[1]:03}.ima"] = clip_file(data, CODECS[a.codec], len(pcm) // FRAME, a.gap_ms)
         print(f"{path.name:34} {level:7.1f} {gain:+7.1f} {len(pcm) / RATE:6.2f} s")
-    if failed or not entries:
-        sys.exit(f"{failed} file(s) rejected, no library written" if failed else "no clips found")
+    if failed or not files:
+        sys.exit(f"{failed} file(s) rejected, nothing written" if failed else "no clips found")
 
-    payload = b"".join(entries) + bytes(audio)
-    hdr = struct.pack("<IHBBIIII", 0x424C4147, 1, CODECS[a.codec], 0, 0, len(entries), 28 + len(payload),
-                      zlib.crc32(payload))
-    a.output.write_bytes(hdr + struct.pack("<I", zlib.crc32(hdr)) + payload)
-    print(f"\n{a.output}: {len(entries)} clips, {28 + len(payload):,} bytes, codec {a.codec}")
+    if (a.output / "audio").is_dir():
+        shutil.rmtree(a.output / "audio")                                     # only ever our own output
+    for name, data in files.items():
+        (a.output / name).parent.mkdir(parents=True, exist_ok=True)
+        (a.output / name).write_bytes(data)
+    image = a.output.with_suffix(".lfs")
+    build_image(a.output, image)
+    print(f"\n{image}: {len(files)} clips, {image.stat().st_size:,} bytes, codec {a.codec}")
 
 
 if __name__ == "__main__":

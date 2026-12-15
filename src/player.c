@@ -5,16 +5,12 @@
 #define MS_TO_FRAMES(ms)  (((uint32_t)(ms) + 19u) / 20u)
 #define FALLBACK_FRAMES   100u
 
-static uint32_t clip_bytes(const player_t *p, uint8_t i)
-{
-    return (uint32_t)p->clip[i].frame_count * p->codec->frame_bytes;
-}
-
 static void enter_clip(player_t *p, uint8_t i)
 {
     p->seg = SEG_CLIP;
     p->clip_now = i;
-    p->frames_left = p->clip[i].frame_count;
+    p->frames_left = p->clip[i].hdr.frame_count;
+    p->codec = audio_codec_get(p->clip[i].hdr.codec_id);
     p->codec->reset(&p->state);
 }
 
@@ -29,7 +25,7 @@ static void next_segment(player_t *p)
     case SEG_CLIP:
         if (p->clip_now + 1u < p->clip_count) {
             p->seg = SEG_SILENCE;
-            p->frames_left = MS_TO_FRAMES(p->clip[p->clip_now].gap_after_ms);
+            p->frames_left = MS_TO_FRAMES(p->clip[p->clip_now].hdr.gap_after_ms);
         } else if (p->round + 1u < p->cfg.repeats) {
             p->seg = SEG_SILENCE;
             p->frames_left = MS_TO_FRAMES(p->cfg.repeat_gap_ms);
@@ -50,50 +46,56 @@ static void next_segment(player_t *p)
     }
 }
 
-void player_start(player_t *p, const audio_lib_t *lib, const uint16_t ids[PLAYER_CLIPS],
+void player_start(player_t *p, clip_store_t *store, const uint16_t ids[PLAYER_CLIPS],
                   const player_config_t *cfg)
 {
+    player_stop(p);
     memset(p, 0, sizeof *p);
-    p->lib = lib;
+    p->store = store;
     p->cfg = *cfg;
     if (p->cfg.repeats == 0) p->cfg.repeats = 1;
-    if (lib) p->codec = audio_codec_get(lib->hdr.codec_id);
 
     for (uint8_t i = 0; i < PLAYER_CLIPS; i++) {
-        audio_entry_t e;
-        if (lib && audio_lib_find(lib, (uint8_t)('A' + i), ids[i], &e) == LIB_OK &&
-            audio_lib_check_clip(lib, &e) == LIB_OK)
-            p->clip[p->clip_count++] = e;                /* a bad clip is skipped */
-        else
-            p->missing_clips++;
+        clip_reader_t *r = &p->clip[p->clip_count];
+        if (store && clip_open(store, r, (uint8_t)('A' + i), ids[i]) == STORE_OK) {
+            if (clip_check(store, r) == STORE_OK) { p->clip_count++; continue; }
+            clip_close(store, r);                        /* a bad clip is skipped */
+        }
+        p->missing_clips++;
     }
     p->seg = SEG_LEAD_IN;
     p->frames_left = MS_TO_FRAMES(cfg->lead_in_ms);
 }
 
-/* One short flash read per call, so other users of the bus get a turn. */
+void player_stop(player_t *p)
+{
+    for (uint8_t i = 0; i < PLAYER_CLIPS; i++) clip_close(p->store, &p->clip[i]);
+}
+
+/* One short read per call, so other users of the bus get a turn. */
 static bool read_ahead(player_t *p)
 {
-    if (p->clip_count == 0 || p->rd_round >= p->cfg.repeats) return false;
+    if (p->clip_count == 0 || p->rd_round >= p->cfg.repeats || p->read_failed) return false;
+    if (flash_is_busy()) return false;                   /* never start a read that would wait */
 
+    clip_reader_t *r = &p->clip[p->rd_clip];
     uint32_t head = (p->ra_tail + p->ra_count) % READ_AHEAD_BYTES;
     uint32_t n = READ_AHEAD_BYTES - p->ra_count;
-    uint32_t left = clip_bytes(p, p->rd_clip) - p->rd_offset;
+    uint32_t left = r->audio_bytes - p->rd_offset;
     if (n > left) n = left;
     if (n > READ_AHEAD_BYTES - head) n = READ_AHEAD_BYTES - head;
     if (n > FLASH_READ_BYTES) n = FLASH_READ_BYTES;
     if (n == 0) return false;
 
-    flash_status_t st = flash_read(p->lib->audio_addr + p->clip[p->rd_clip].offset + p->rd_offset,
-                                   p->ra + head, n);
-    if (st != FLASH_OK) {
-        if (st == FLASH_ERROR) p->flash_errors++;
-        return false;                                    /* try again on the next call */
+    if (clip_read(p->store, r, p->ra + head, n) != STORE_OK) {
+        p->read_failed = true;                           /* littlefs caches are unreliable now: do not retry */
+        return false;
     }
     p->ra_count += n;
     p->rd_offset += n;
-    if (p->rd_offset == clip_bytes(p, p->rd_clip)) {
+    if (p->rd_offset == r->audio_bytes) {
         p->rd_offset = 0;
+        if (clip_rewind(p->store, r) != STORE_OK) p->read_failed = true;
         if (++p->rd_clip == p->clip_count) { p->rd_clip = 0; p->rd_round++; }
     }
     return true;
@@ -115,7 +117,10 @@ static bool decode_frame(player_t *p, int16_t pcm[FRAME_SAMPLES])
     case SEG_CLIP: {
         uint8_t in[FRAME_MAX_BYTES];
         uint32_t n = p->codec->frame_bytes;
-        if (p->ra_count < n) return false;
+        if (p->ra_count < n) {
+            if (p->read_failed) { p->seg = SEG_DONE; p->frames_left = 0; }
+            return false;
+        }
         for (uint32_t i = 0; i < n; i++) in[i] = p->ra[(p->ra_tail + i) % READ_AHEAD_BYTES];
         p->ra_tail = (p->ra_tail + n) % READ_AHEAD_BYTES;
         p->ra_count -= n;

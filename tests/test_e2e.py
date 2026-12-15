@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""End-to-end tests: real files -> packer -> flash image -> C player -> simulated call."""
-import re, struct, subprocess, sys, tempfile, wave
+"""End-to-end tests: real files -> packer -> littlefs image -> C player -> simulated call."""
+import os, re, struct, subprocess, sys, tempfile, wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
@@ -26,12 +26,13 @@ def wav(path):
         return w.readframes(w.getnframes())
 
 
-def clips(image):
-    magic, ver, codec, _, seq, count, total, pcrc, hcrc = struct.unpack("<IHBBIIIII", image[:28])
-    for i in range(count):
-        cat, _, cid, off, frames, gap, crc = struct.unpack("<BBHIHHI", image[28 + 16 * i:44 + 16 * i])
-        base = 28 + 16 * count + off
-        yield chr(cat), cid, image[base:base + frames * 160]
+def clip_files(root):
+    """Category, number and audio of every clip file the packer wrote."""
+    for f in sorted((root / "audio").glob("[ABC]/*.ima")):
+        data = f.read_bytes()
+        magic, ver, codec, gap, frames, crc = struct.unpack("<IBBHII", data[:16])
+        assert len(data) == 16 + frames * 160
+        yield f.parent.name, int(f.stem), data[16:]
 
 
 def ffmpeg_decode(data):
@@ -53,14 +54,15 @@ def speech_level(pcm):
     return 20 * np.log10(np.sqrt(np.mean(r ** 2)))
 
 
-# 1. Converter and decoder
-lib, img = T / "library.bin", T / "flash.img"
+# 1. Converter, littlefs image and decoder
+lib, lfs_img, img = T / "library", T / "library.lfs", T / "flash.img"
 r = run(sys.executable, PACK, ROOT / "clips", lib)
 check(r.returncode == 0, "MP3, Opus, WAV and M4A files convert")
-check(run(POC, "load", img, lib).returncode == 0, "library loads into flash")
-image = lib.read_bytes()
-parts = {(c, i): ffmpeg_decode(d) for c, i, d in clips(image) if len(d) < 60000}      # WAV block limit
-long_clip = next(d for c, i, d in clips(image) if (c, i) == ("C", 1))
+img.write_bytes(os.urandom(64 << 20))                       # a used chip, not a blank one
+r = run(POC, "image", img, lfs_img)
+check(r.returncode == 0, "image built by littlefs-python mounts in the C library", r.stdout.strip())
+parts = {(c, i): ffmpeg_decode(d) for c, i, d in clip_files(lib) if len(d) < 60000}      # WAV block limit
+long_clip = next(d for c, i, d in clip_files(lib) if (c, i) == ("C", 1))
 run(POC, "play", img, 1, 1, 1, T / "long.wav")                                          # ends with C 1
 levels = [speech_level(p) for p in (*parts.values(), wav(T / "long.wav")[-4 * len(long_clip):])]
 check(max(levels) - min(levels) < 1.5, "clips are level-matched", f"{min(levels):.1f} to {max(levels):.1f} dBFS")
@@ -71,19 +73,43 @@ expected = sil(1000) + once + sil(1500) + once
 run(POC, "play", img, 1, 3, 2, T / "short.wav")
 check(wav(T / "short.wav") == expected, "whole message matches ffmpeg's decoder bit for bit")
 
-# 2. Files users will get wrong
+# 2. Changing single clips, and reading the result back with the Python tool
+r = run(POC, "sync", img, lib)
+check("0 clip(s) sent, 8 unchanged" in r.stdout, "nothing is sent when nothing changed")
+changed = T / "changed"
+changed.mkdir()
+for f in (ROOT / "clips").iterdir():
+    if f.name.startswith("B_003"):
+        (changed / "B_003_other.opus").write_bytes((ROOT / "clips/A_002_test-message.opus").read_bytes())
+    else:
+        (changed / f.name).write_bytes(f.read_bytes())
+run(sys.executable, PACK, changed, T / "lib2")
+r = run(POC, "sync", img, T / "lib2")
+check("sent B 3" in r.stdout and "1 clip(s) sent, 7 unchanged" in r.stdout, "only the changed clip is sent")
+run(POC, "play", img, 1, 3, 2, T / "new.wav")
+once2 = parts["A", 1] + sil(200) + parts["A", 2] + sil(200) + parts["C", 2]
+check(wav(T / "new.wav") == sil(1000) + once2 + sil(1500) + once2, "the new clip plays, the others are untouched")
+part = T / "partition.lfs"
+part.write_bytes(img.read_bytes()[1 << 20:16 << 20])
+r = run("littlefs-python", "extract", part, T / "out", "--block-size", 4096, "--name-max", 31)
+same = {f.relative_to(T / "lib2"): f.read_bytes() for f in (T / "lib2/audio").rglob("*.ima")}
+back = {f.relative_to(T / "out"): f.read_bytes() for f in (T / "out/audio").rglob("*.ima")}
+check(r.returncode == 0 and same == back, "littlefs-python reads back what the C library wrote")
+run(POC, "sync", img, lib)
+
+# 3. Files users will get wrong
 bad = T / "bad"
 bad.mkdir()
 (bad / "A_001_text.mp3").write_text("not audio")
 run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000", "-t", "2", bad / "A_002_silent.wav")
 run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=440:d=9", bad / "B_001_long.wav")
 run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=440:d=1", bad / "hello.wav")
-r = run(sys.executable, PACK, bad, T / "bad.bin")
-check(r.returncode != 0 and r.stdout.count("REJECTED") == 4 and not (T / "bad.bin").exists(),
+r = run(sys.executable, PACK, bad, T / "bad-out")
+check(r.returncode != 0 and r.stdout.count("REJECTED") == 4 and not (T / "bad-out.lfs").exists(),
       "damaged, silent, too long and misnamed files are rejected")
 
 
-# 3. Simulated calls, in parallel
+# 4. Simulated calls, in parallel
 def call(name, pace, *module_args):
     at, pcm, out = T / f"{name}.at", T / f"{name}.pcm", T / f"{name}.wav"
     m = subprocess.Popen([sys.executable, str(MODULE), "--at", str(at), "--pcm", str(pcm), "--wav", str(out),

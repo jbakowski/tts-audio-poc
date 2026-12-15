@@ -1,5 +1,7 @@
 gsm_poc
 test_core
 *.img
-*.bin
+*.lfs
+library/
 /*.wav
+*.o

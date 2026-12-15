@@ -1,8 +1,11 @@
-/* gsm_poc load   FLASH.img LIBRARY.bin                     write a library to the inactive slot
+/* gsm_poc image  FLASH.img CLIPS.lfs                       program a littlefs image, as in production
+ * gsm_poc sync   FLASH.img DIR                             send only new or changed clips from DIR
+ * gsm_poc list   FLASH.img                                 show the clips on the device
  * gsm_poc play   FLASH.img A B C OUT.wav                   render the message to a file
  * gsm_poc stream FLASH.img A B C AT_PORT PCM_PORT NUMBER [rx|timer]
  *                                                          place a call and stream the message */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -17,28 +20,96 @@
 
 static const player_config_t config = { .lead_in_ms = 1000, .repeat_gap_ms = 1500, .repeats = 2 };
 static player_t player;
-static audio_lib_t lib;
+static clip_store_t store;
 
 static int die(const char *what) { fprintf(stderr, "error: %s\n", what); return 1; }
 
-static int cmd_load(const char *img, const char *path)
+/* Programs only the sectors the image covers. littlefs erases the rest before it uses it. */
+static int cmd_image(const char *img, const char *path)
 {
-    audio_lib_header_t h;
-    audio_lib_update_t u;
-    uint8_t buf[1024];
+    uint8_t sector[FLASH_SECTOR_SIZE];
+    uint32_t off = 0;
     size_t n;
-    FILE *f = fopen(path, "rb");
-
     if (flash_sim_load(img)) return die("flash image is not 64 MB");
-    if (!f || fread(&h, sizeof h, 1, f) != 1) return die("cannot read the library");
-    if (audio_lib_update_begin(&u, &h) != LIB_OK) return die("library header rejected");
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
-        if (audio_lib_update_write(&u, buf, n) != LIB_OK) return die("write failed");
+    FILE *f = fopen(path, "rb");
+    if (!f) return die("cannot read the littlefs image");
+    while ((n = fread(sector, 1, sizeof sector, f)) > 0) {
+        if (off >= CLIP_PART_SIZE) return die("image is larger than the partition");
+        if (flash_erase_sector(CLIP_PART_ADDR + off) != FLASH_OK) return die("erase failed");
+        for (size_t i = 0; i < n; i += FLASH_PAGE_SIZE)
+            if (flash_program(CLIP_PART_ADDR + off + (uint32_t)i, sector + i,
+                              n - i < FLASH_PAGE_SIZE ? n - i : FLASH_PAGE_SIZE) != FLASH_OK)
+                return die("program failed");
+        off += FLASH_SECTOR_SIZE;
+    }
     fclose(f);
-    if (audio_lib_update_commit(&u) != LIB_OK) return die("library failed verification");
+    if (clip_store_mount(&store) != STORE_OK) return die("the image does not mount");
     if (flash_sim_save(img)) return die("cannot save the flash image");
-    printf("library written to slot %d, sequence %u, %u clips\n", u.slot_addr == AUDIO_SLOT1_ADDR,
-           u.hdr.sequence, u.hdr.entry_count);
+    printf("littlefs image programmed: %u sectors\n", off / FLASH_SECTOR_SIZE);
+    return 0;
+}
+
+static bool on_device(uint8_t category, uint16_t id, clip_header_t *h)
+{
+    static clip_reader_t r;
+    if (clip_open(&store, &r, category, id) != STORE_OK) return false;
+    *h = r.hdr;
+    const bool good = clip_check(&store, &r) == STORE_OK;
+    clip_close(&store, &r);
+    return good;
+}
+
+/* What the configuration app would do over its link: compare CRCs, send what differs. */
+static int cmd_sync(const char *img, const char *dir)
+{
+    char path[1024];
+    uint8_t buf[512];
+    int sent = 0, same = 0;
+    if (flash_sim_load(img)) return die("flash image is not 64 MB");
+    if (clip_store_mount(&store) != STORE_OK) return die("partition does not mount; program an image first");
+    for (uint8_t c = 'A'; c <= 'C'; c++) {
+        struct dirent **list;
+        snprintf(path, sizeof path, "%s/audio/%c", dir, c);
+        int count = scandir(path, &list, NULL, alphasort);
+        for (int i = 0; i < count; i++) {
+            clip_header_t h, dev;
+            char *end;
+            const unsigned long id = strtoul(list[i]->d_name, &end, 10);
+            snprintf(path, sizeof path, "%s/audio/%c/%s", dir, c, list[i]->d_name);
+            free(list[i]);
+            if (strcmp(end, ".ima") || id > 65535) continue;
+            FILE *f = fopen(path, "rb");
+            if (!f || fread(&h, sizeof h, 1, f) != 1) return die(path);
+            if (on_device(c, (uint16_t)id, &dev) && dev.crc32 == h.crc32) { same++; fclose(f); continue; }
+            store_status_t st = clip_put_begin(&store, c, (uint16_t)id, &h);
+            for (size_t n; st == STORE_OK && (n = fread(buf, 1, sizeof buf, f)) > 0; )
+                st = clip_put_write(&store, buf, (uint32_t)n);
+            if (st == STORE_OK) st = clip_put_commit(&store);
+            fclose(f);
+            if (st != STORE_OK) return die(st == STORE_FULL ? "partition is full" : "clip rejected");
+            printf("sent %c %lu\n", c, id);
+            sent++;
+        }
+        if (count >= 0) free(list);
+    }
+    if (flash_sim_save(img)) return die("cannot save the flash image");
+    printf("%d clip(s) sent, %d unchanged\n", sent, same);
+    return 0;
+}
+
+static int cmd_list(const char *img)
+{
+    uint32_t used = 0;
+    if (flash_sim_load(img)) return die("flash image is not 64 MB");
+    if (clip_store_mount(&store) != STORE_OK) return die("partition does not mount");
+    for (uint8_t c = 'A'; c <= 'C'; c++)
+        for (uint32_t id = 0; id <= 999; id++) {
+            clip_header_t h;
+            if (on_device(c, (uint16_t)id, &h))
+                printf("%c %3u  %6.2f s  crc %08x\n", c, id, h.frame_count * 0.02, h.crc32);
+        }
+    if (clip_store_used_blocks(&store, &used) != STORE_OK) return die("cannot read the partition");
+    printf("%u of %u blocks used\n", used, CLIP_PART_SIZE / FLASH_SECTOR_SIZE);
     return 0;
 }
 
@@ -47,9 +118,9 @@ static int prepare(const char *img, char **ids)
     uint16_t id[PLAYER_CLIPS];
     for (size_t i = 0; i < PLAYER_CLIPS; i++) id[i] = (uint16_t)strtoul(ids[i], NULL, 10);
     if (flash_sim_load(img)) return die("flash image is not 64 MB");
-    const bool ok = audio_lib_open(&lib) == LIB_OK;
-    if (!ok) fprintf(stderr, "no valid library, using the fallback tone\n");
-    player_start(&player, ok ? &lib : NULL, id, &config);
+    const bool ok = clip_store_mount(&store) == STORE_OK;
+    if (!ok) fprintf(stderr, "partition does not mount, using the fallback tone\n");
+    player_start(&player, ok ? &store : NULL, id, &config);
     if (ok && player.missing_clips) fprintf(stderr, "%u clip(s) missing or damaged, skipped\n", player.missing_clips);
     player_service(&player);                    /* prefill before the call is answered */
     return 0;
@@ -81,6 +152,7 @@ static int cmd_play(const char *img, char **ids, const char *out)
     rewind(f);
     fwrite(h, 1, sizeof h, f);
     fclose(f);
+    player_stop(&player);
     printf("%s: %.2f s, underrun bytes %u\n", out, bytes / 32000.0, player.underrun_bytes);
     return 0;
 }
@@ -182,6 +254,7 @@ static int cmd_stream(const char *img, char **ids, const char *at, const char *p
     }
     printf("%s after %.2f s: received %zu bytes, sent %zu, underrun bytes %u\n", hung_up ? "remote hung up" : "done",
            now() - start, rx_total, tx_total, player.underrun_bytes);
+    player_stop(&player);
     if (!hung_up) usleep(300000);               /* let the module play what it has buffered */
     at_cmd(at_fd, "AT+CPCMREG=0", "OK", 2);
     if (!hung_up) at_cmd(at_fd, "AT+CHUP", "OK", 5);
@@ -191,11 +264,15 @@ static int cmd_stream(const char *img, char **ids, const char *at, const char *p
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc == 4 && !strcmp(argv[1], "load")) return cmd_load(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "image")) return cmd_image(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "sync")) return cmd_sync(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "list")) return cmd_list(argv[2]);
     if (argc == 7 && !strcmp(argv[1], "play")) return cmd_play(argv[2], argv + 3, argv[6]);
     if ((argc == 9 || argc == 10) && !strcmp(argv[1], "stream"))
         return cmd_stream(argv[2], argv + 3, argv[6], argv[7], argv[8], argc == 9 || strcmp(argv[9], "timer"));
-    fprintf(stderr, "usage: gsm_poc load FLASH.img LIBRARY.bin\n"
+    fprintf(stderr, "usage: gsm_poc image FLASH.img CLIPS.lfs\n"
+                    "       gsm_poc sync FLASH.img DIR\n"
+                    "       gsm_poc list FLASH.img\n"
                     "       gsm_poc play FLASH.img A B C OUT.wav\n"
                     "       gsm_poc stream FLASH.img A B C AT_PORT PCM_PORT NUMBER [rx|timer]\n");
     return 2;

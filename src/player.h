@@ -7,7 +7,7 @@
 #define PLAYER_H
 #include <stdbool.h>
 #include "audio_codec.h"
-#include "audio_lib.h"
+#include "clip_store.h"
 
 #define PLAYER_CLIPS        3u
 #define READ_AHEAD_BYTES    4096u                        /* 0.5 s of ADPCM */
@@ -24,10 +24,9 @@ typedef struct {
 typedef enum { SEG_LEAD_IN, SEG_CLIP, SEG_SILENCE, SEG_FALLBACK, SEG_DONE } player_segment_t;
 
 typedef struct {
-    const audio_lib_t   *lib;
-    const audio_codec_t *codec;
+    clip_store_t *store;
     player_config_t cfg;
-    audio_entry_t clip[PLAYER_CLIPS];
+    clip_reader_t clip[PLAYER_CLIPS];                    /* open for the whole message */
     uint8_t clip_count;
 
     /* Flash side: runs ahead of the decoder, across clip boundaries. */
@@ -37,6 +36,7 @@ typedef struct {
     uint32_t ra_tail, ra_count;
 
     /* Decoder side. */
+    const audio_codec_t *codec;
     codec_state_t state;
     player_segment_t seg;
     uint8_t  clip_now, round;
@@ -48,14 +48,17 @@ typedef struct {
 
     uint32_t missing_clips;                              /* diagnostics */
     uint32_t underrun_bytes;
-    uint32_t flash_errors;
+    bool     read_failed;                                /* message cut short */
 } player_t;
 
-/* lib may be NULL when no valid library exists: the fallback tone is played. */
-void player_start(player_t *p, const audio_lib_t *lib, const uint16_t ids[PLAYER_CLIPS],
+/* store may be NULL when the partition cannot be mounted: the fallback tone is played.
+ * Opens the clips, which blocks all writes to the store until player_stop().
+ * player_t must be zeroed before its first use. */
+void player_start(player_t *p, clip_store_t *store, const uint16_t ids[PLAYER_CLIPS],
                   const player_config_t *cfg);
 void player_service(player_t *p);
 /* Fills exactly len bytes (len must be even), adding silence if the ring runs dry. */
 void player_pull(player_t *p, uint8_t *out, size_t len);
 bool player_finished(const player_t *p);
+void player_stop(player_t *p);                           /* after the message, or on hang-up */
 #endif
