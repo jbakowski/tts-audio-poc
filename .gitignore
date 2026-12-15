@@ -1,0 +1,5 @@
+gsm_poc
+test_core
+*.img
+*.bin
+/*.wav

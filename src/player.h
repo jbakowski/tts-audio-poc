@@ -1,0 +1,61 @@
+/* Plays one A, one B and one C clip as a single message, through two buffers:
+ *   flash -> read-ahead (encoded) -> decode -> PCM ring -> USB
+ * player_service() is the decoder task's work, player_pull() the USB task's.
+ * The POC runs them in one thread. On FreeRTOS the ring needs a stream buffer or
+ * a critical section around its counters. */
+#ifndef PLAYER_H
+#define PLAYER_H
+#include <stdbool.h>
+#include "audio_codec.h"
+#include "audio_lib.h"
+
+#define PLAYER_CLIPS        3u
+#define READ_AHEAD_BYTES    4096u                        /* 0.5 s of ADPCM */
+#define FLASH_READ_BYTES    512u
+#define RING_FRAMES         10u                          /* 200 ms */
+#define RING_BYTES          (RING_FRAMES * FRAME_PCM_BYTES)
+
+typedef struct {
+    uint16_t lead_in_ms;
+    uint16_t repeat_gap_ms;
+    uint8_t  repeats;                                    /* total number of times played */
+} player_config_t;
+
+typedef enum { SEG_LEAD_IN, SEG_CLIP, SEG_SILENCE, SEG_FALLBACK, SEG_DONE } player_segment_t;
+
+typedef struct {
+    const audio_lib_t   *lib;
+    const audio_codec_t *codec;
+    player_config_t cfg;
+    audio_entry_t clip[PLAYER_CLIPS];
+    uint8_t clip_count;
+
+    /* Flash side: runs ahead of the decoder, across clip boundaries. */
+    uint8_t  rd_clip, rd_round;
+    uint32_t rd_offset;
+    uint8_t  ra[READ_AHEAD_BYTES];
+    uint32_t ra_tail, ra_count;
+
+    /* Decoder side. */
+    codec_state_t state;
+    player_segment_t seg;
+    uint8_t  clip_now, round;
+    uint32_t frames_left;
+
+    /* USB side. */
+    uint8_t  ring[RING_BYTES];
+    uint32_t ring_tail, ring_count;
+
+    uint32_t missing_clips;                              /* diagnostics */
+    uint32_t underrun_bytes;
+    uint32_t flash_errors;
+} player_t;
+
+/* lib may be NULL when no valid library exists: the fallback tone is played. */
+void player_start(player_t *p, const audio_lib_t *lib, const uint16_t ids[PLAYER_CLIPS],
+                  const player_config_t *cfg);
+void player_service(player_t *p);
+/* Fills exactly len bytes (len must be even), adding silence if the ring runs dry. */
+void player_pull(player_t *p, uint8_t *out, size_t len);
+bool player_finished(const player_t *p);
+#endif
