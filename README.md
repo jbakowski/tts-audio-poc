@@ -1,24 +1,98 @@
-# GSM voice message playback: Linux POC (littlefs)
+# GSM voice message playback: simulator and POC
 
-Turns ordinary audio files into clip files, stores them in a littlefs partition on a simulated 64 MB NOR flash, and
-plays one A + B + C message, either to a WAV file or into a simulated call. `src/` is portable C meant to move to the
-STM32F446 firmware.
+A simulated device that stores voice clips in littlefs and calls you to play one A + B + C message. The device is one C
+process running FreeRTOS tasks, with a UART command line. The cellular module and the phone at the other end are a
+separate process, so you can answer, listen and hang up.
 
-The `main` branch holds the earlier version, which stores all clips in one packed image without a filesystem.
+Branches: `main` has the first POC with a packed clip library, `littlefs` the storage work, `simulator` this version.
 
-## Run it
+## Start
 
-Needs gcc, make, ffmpeg and Python 3 with numpy and littlefs-python (`pip install numpy littlefs-python`).
+Needs gcc, make, ffmpeg and Python 3 with numpy and littlefs-python. tmux is optional.
 
-    make message.wav                 # clips/ -> littlefs image -> flash -> message.wav
-    make message.wav ID="3 1 2" -B   # another combination
-    make listen                      # the same message limited to telephone bandwidth
-    make test                        # all tests, about a minute
+    sudo apt install gcc make ffmpeg python3-venv tmux
+    python3 -m venv .venv && . .venv/bin/activate && pip install numpy littlefs-python
+    make sim
 
-To try your own recordings, put them in `clips/` as `A_004_name.mp3`, `B_004_name.m4a` and so on. Any format ffmpeg
-reads will work. The clips supplied are synthetic placeholders (`tools/make_samples.sh`).
+`make sim` builds everything, makes a littlefs image from `clips/` and opens the device and the phone side by side.
+Without tmux, use two terminals: `tools/phone.py` and `./gsm_device --fs library.lfs`.
 
-## Working with the filesystem
+    gsm:/> call 1 2 1          the phone rings: press a in its window to answer, d to decline, h to hang up
+    gsm:/> status              works during a call, like every other command
+    gsm:/> hangup
+
+Calls play on your speakers through pacat, aplay or ffplay, whichever works, and are saved in `calls/`.
+
+## UART commands
+
+| Command | Purpose |
+|---|---|
+| `call A B C [number]`, `hangup`, `status` | Calls |
+| `set repeats N`, `set lead-in MS`, `set repeat-gap MS` | How messages are played |
+| `list`, `rm A 4` | Voice clips; `list` checks every CRC |
+| `ls`, `cd`, `pwd`, `tree`, `df` | Walk the filesystem |
+| `info A 1`, `info FILE`, `hexdump FILE [offset] [length]` | Look inside files |
+| `stats` | Tasks, flash operations, heap |
+| `sim help` | Simulator-only tricks, below |
+
+| Simulator only | Effect |
+|---|---|
+| `sim flash-busy 500` | Flash cannot be read for 500 ms, as during an erase |
+| `sim timing typical\|worst\|off` | Flash speed, from the MX25L51273G datasheet |
+| `sim corrupt B 2` | Flips one bit in a clip |
+| `sim sync FOLDER` | Uploads new or changed clips in the background, e.g. `sim sync library` |
+| `sim power-cut [N]` | Cuts the power now, or during flash write N from now |
+| `sim reboot` | Restarts the program; only the flash keeps its contents |
+| `sim save FILE` | Saves the partition; open it with `littlefs-python extract` |
+
+Every command ends with `OK` or `ERROR: reason`. Lines starting with `+` or `[` come from other tasks at any time.
+There is history (arrow up), and Ctrl-D stops the simulator.
+
+**Use another terminal program:** `./gsm_device --fs library.lfs --uart pty` prints a port for `picocom`, or for your
+own scripts.
+
+**Run a script:** `printf 'sim wait\ncall 1 2 1\nsim wait\n' | ./gsm_device --fs library.lfs`, with
+`tools/phone.py --auto-answer 1` running.
+
+**Your own clips:** put them in `clips/` as `B_004_name.mp3` (any format ffmpeg reads), run
+`python3 tools/pack.py clips library`, then type `sim sync library` in the running device. The clips supplied are
+synthetic placeholders.
+
+## How it is built
+
+| Task | Priority | Job |
+|---|---|---|
+| usb | 5 | PCM ring to module, one byte out for each byte in |
+| decoder | 4 | littlefs to ADPCM to PCM ring |
+| call, modem | 3 | Call state machine; AT port |
+| shell | 2 | UART commands |
+| upload | 1 | Background clip upload |
+
+`src/` holds the player, decoder and clip store, `device/` the tasks. Received bytes arrive through the FreeRTOS tick
+hook, which plays the part of the interrupts. `third_party/` has FreeRTOS V11.3.3 and littlefs v2.11.3, unmodified.
+
+## What it cannot show
+
+- CPU load, stack use and exact timing. Linux schedules the process, and the FreeRTOS tick runs slightly slow.
+- **Real A7602E-H behaviour. The phone's timing and buffering are assumptions.**
+- STM32 drivers for USB, SPI and UART.
+- The call's speech codec. Real calls will sound worse.
+
+## Tests
+
+    make test        # everything, about 2 minutes
+    make test-san    # the device tests with address and undefined-behaviour checks
+
+`tests/test_device.py` drives the device over its UART and compares what the phone heard with the expected audio, byte
+for byte. It covers random clip combinations with other commands running, hang-ups at many moments, a lost module, flash
+stalls, damaged clips, interrupted uploads, power cuts and reboots.
+
+## Offline tool
+
+`make message.wav ID="3 1 2" -B` renders a message to a file without a call, and `make listen` limits it to telephone
+bandwidth. Both use `gsm_poc`, which works on a flash image file.
+
+### Filesystem images
 
     ./gsm_poc image flash.img library.lfs    # program a whole image, as in production
     ./gsm_poc sync  flash.img library        # send only new or changed clips, compared by CRC
@@ -36,32 +110,7 @@ reads will work. The clips supplied are synthetic placeholders (`tools/make_samp
 
 These must match between `src/clip_store.h` and `tools/pack.py`. Both check the on-disk format.
 
-## Simulated call
-
-    python3 tools/fake_module.py --wav call.wav &
-    ./gsm_poc stream flash.img 1 2 1 /tmp/gsm_at /tmp/gsm_pcm +48000000000
-
-With a real module, replace the two ports with its AT and PCM serial ports (and the number with yours). Use native
-Linux rather than WSL. Add `timer` at the end to pace by the PC clock instead of by incoming audio.
-
-`fake_module.py` can run its clock fast or slow, hang up, and lose a byte; see `--help`. **Its timing and buffering
-are assumptions, not measured A7602E-H behaviour.**
-
-## Files
-
-| Path | Purpose | Goes to firmware? |
-|---|---|---|
-| `src/clip_store.*` | Clips on littlefs: open, check, replace, remove | Yes |
-| `src/player.*` | Flash read-ahead, A/B/C sequence, repeats, PCM ring | Yes |
-| `src/audio_codec.*` | 20 ms codec interface; IMA ADPCM and raw PCM | Yes |
-| `src/crc32.*` | CRC, same as zlib | Yes |
-| `src/flash_if.h` | Four flash functions to implement on the target | Yes |
-| `third_party/littlefs/` | The filesystem (BSD-3-Clause) | Yes |
-| `host/` | Flash simulator and command-line program | No |
-| `tools/pack.py` | Stand-in for the configuration app | No, but it shows what the app must do |
-| `tests/` | Core and end-to-end tests | Core tests can join your Linux test build |
-
-## Porting notes
+## Lessons for the firmware
 
 - **`flash_read` must wait while the chip is busy, and must not return an error for it.** littlefs marks its cache as
   valid before it reads, so a retry after a failed read returns stale data. The player calls `flash_is_busy()` first and
@@ -75,16 +124,8 @@ are assumptions, not measured A7602E-H behaviour.**
   message and on hang-up.
 - Guard the clip store with a mutex. One upload step can hold it for about half a second on a nearly full partition,
   plus the time for any erase.
-- `player_service()` is the decoder task's work and `player_pull()` the USB task's. The POC calls both from one thread.
-  With two tasks, protect the ring counters with a critical section, or replace the ring with a FreeRTOS stream buffer.
+- **Let the decoder wait for the clip store's mutex instead of polling it.** With polling, another task that took the
+  mutex again and again starved the decoder and caused dropouts. Decode first, then wait briefly. Long reads such as a CRC
+  check should release the mutex after every chunk.
 - No heap is used (`LFS_NO_MALLOC`). Allocate `player_t` (11.8 kB) and `clip_store_t` (1.7 kB) statically. Those are
   64-bit PC sizes; they will be slightly smaller on the STM32.
-
-## Not covered
-
-- Real A7602E-H behaviour: PCM pacing, byte loss, zero-length packets, AT responses.
-- The call's speech codec (AMR-NB or AMR-WB). `make listen` limits the bandwidth only.
-- STM32 USB host driver, SPI driver, CPU load, stack use, code size on Cortex-M4.
-- G.722. The codec interface has room for it. On the sample message, ffmpeg's G.722 had about 37 dB signal-to-noise
-  ratio against 30 dB for IMA ADPCM.
-- Loudness matching is one gain per clip, limited by its peak. There is no compressor or limiter.

@@ -1,0 +1,3 @@
+FreeRTOS-Kernel V11.3.3, commit 89592801dd8b73329a7583719b7e3567b50910e5
+https://github.com/FreeRTOS/FreeRTOS-Kernel
+Unmodified subset: kernel sources, heap_4 and the GCC/Posix port.

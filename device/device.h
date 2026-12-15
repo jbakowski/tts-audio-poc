@@ -1,0 +1,101 @@
+/* Simulated device: one Linux process running FreeRTOS tasks, as the firmware would.
+ *
+ *   shell (2)   UART commands                upload (1)  background clip upload
+ *   call  (3)   call state machine           modem (3)   AT port, reconnects the module
+ *   decoder (4) flash -> ADPCM -> PCM ring   usb (5)     PCM ring -> module, at its pace
+ *
+ * Tasks are interrupted by signals, possibly inside libc. So tasks never use malloc or stdio:
+ * only vsnprintf without floats, and plain system calls. */
+#ifndef DEVICE_H
+#define DEVICE_H
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "semphr.h"
+#include "stream_buffer.h"
+#include "clip_store.h"
+#include "player.h"
+
+/* ---- main.c ---- */
+extern char **device_argv;
+uint32_t uptime_ms(void);                        /* real time, not FreeRTOS ticks */
+void die(const char *what) __attribute__((noreturn));
+void device_exit(int code) __attribute__((noreturn));
+
+/* ---- io.c: UART and module ports; "interrupts" are the tick hook ---- */
+typedef struct { const char *at_path, *pcm_path; bool uart_pty; } io_config_t;
+extern StreamBufferHandle_t uart_rx, at_rx, pcm_rx;
+extern volatile bool uart_closed;                /* end of input on stdin */
+extern bool uart_is_terminal;
+void io_init(const io_config_t *cfg);
+void io_restore_terminal(void);
+void uart_write(const void *data, size_t len);
+bool module_open(void);
+void module_close(void);
+bool module_lost(void);
+bool at_write(const char *text);
+bool pcm_write(const void *data, size_t len);
+
+/* ---- console.c: line editor, output ---- */
+void console_init(bool plain);
+void console_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+bool console_read(char *line, size_t size);      /* false at end of input */
+
+/* ---- shell.c ---- */
+void shell_task(void *arg);
+extern char shell_cwd[];
+
+/* ---- storage.c: the clip store and its mutex ---- */
+extern clip_store_t store;
+void storage_init(const char *image_path);
+bool storage_lock(uint32_t timeout_ms);
+void storage_unlock(void);
+/* Checks a stored clip's CRC, giving other tasks a turn after every chunk. One reader per task. */
+store_status_t storage_check(clip_reader_t *r, uint8_t category, uint16_t id, clip_header_t *h);
+void storage_boot_report(void);
+
+/* ---- audio.c ---- */
+typedef struct { uint32_t underrun_ms, missing, buffered_ms, lowest_buffer_ms; bool read_failed; } audio_stats_t;
+extern player_config_t audio_config;
+void audio_init(void);
+void audio_prepare(uint32_t call, const uint16_t ids[PLAYER_CLIPS]);     /* answers with EV_PREPARED */
+void audio_stream(bool on);                                              /* EV_PLAYED when the message is over */
+void audio_stop(void);
+audio_stats_t audio_stats(void);
+
+/* ---- call.c ---- */
+typedef enum {
+    EV_START, EV_HANGUP, EV_PREPARED, EV_PLAYED, EV_PCM_LOST, EV_MODULE_UP, EV_MODULE_DOWN,
+    EV_AT_OK, EV_AT_ERROR, EV_ANSWERED, EV_REMOTE_END, EV_BUSY
+} event_type_t;
+typedef struct {
+    event_type_t type;
+    uint32_t call;                               /* call number, for audio events */
+    uint32_t missing;
+    uint16_t ids[PLAYER_CLIPS];
+    char number[21];
+    TaskHandle_t reply_to;
+} event_t;
+typedef enum { REPLY_OK = 1, REPLY_NO_MODULE, REPLY_BUSY, REPLY_NO_CALL } call_reply_t;
+typedef struct {
+    const char *state;
+    bool active, playing;
+    uint16_t ids[PLAYER_CLIPS];
+    char number[21];
+    uint32_t state_ms, made, played;
+} call_status_t;
+extern uint32_t call_ring_timeout_ms;
+void call_init(void);
+void call_post(const event_t *e);
+call_reply_t call_request(event_t *e);           /* EV_START or EV_HANGUP, from the shell */
+call_status_t call_status(void);
+
+/* ---- sim.c: things only a simulator can do ---- */
+void sim_init(void);
+void sim_command(int argc, char **argv);
+bool sim_set_timing(const char *name);
+void sim_reboot(const char *reason) __attribute__((noreturn));
+#endif

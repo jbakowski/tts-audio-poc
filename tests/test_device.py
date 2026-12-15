@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Drives the simulated device over its UART, with the simulated phone at the other end."""
+import os, pty, random, re, select, struct, subprocess, sys, tempfile, time, wave
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import pack
+
+DEVICE = ROOT / os.environ.get("GSM_DEVICE", "gsm_device")
+tmp_dir = tempfile.TemporaryDirectory()
+T = Path(tmp_dir.name)
+
+
+def check(ok, what, detail=""):
+    if not ok:
+        raise AssertionError(f"{what}\n{detail}")
+
+
+class Phone:
+    def __init__(self, name, *args):
+        self.dir = T / name
+        self.dir.mkdir(exist_ok=True)
+        self.ports = ["--at", str(self.dir / "at"), "--pcm", str(self.dir / "pcm")]
+        self.start(*args)
+
+    def start(self, *args):
+        self.log = open(self.dir / "phone.log", "a")
+        self.p = subprocess.Popen([sys.executable, str(ROOT / "tools/phone.py"), *self.ports, "--no-audio",
+                                   "--calls", str(self.dir / "calls"), *map(str, args)],
+                                  stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+        while not (self.dir / "pcm").is_symlink():
+            check(self.p.poll() is None, "the phone did not start", (self.dir / "phone.log").read_text())
+            time.sleep(0.02)
+
+    def stop(self):
+        self.p.terminate()
+        self.p.wait()
+        self.log.close()
+
+    def recordings(self):
+        return sorted((self.dir / "calls").glob("call-*.wav"))
+
+    def heard(self, n=-1):
+        with wave.open(str(self.recordings()[n])) as w:
+            return w.readframes(w.getnframes())
+
+
+class Device:
+    """Plain UART over pipes: commands in, lines out."""
+
+    def __init__(self, phone, image, *args):
+        self.p = subprocess.Popen([str(DEVICE), "--fs", str(image), *(phone.ports if phone else ["--at", "/none"]),
+                                   *map(str, args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT)
+        self.out, self.pos = "", 0
+
+    def pump(self, timeout):
+        if select.select([self.p.stdout], [], [], timeout)[0]:
+            data = os.read(self.p.stdout.fileno(), 65536)
+            check(data, "the device stopped", self.out[-2000:])
+            self.out += data.decode(errors="replace")
+
+    def wait(self, pattern, timeout=15):
+        """Waits for a line matching the pattern, after everything already consumed."""
+        end = time.monotonic() + timeout
+        while True:
+            m = re.compile(pattern, re.M).search(self.out, self.pos)
+            if m and "\n" in self.out[m.end():]:
+                self.pos = self.out.index("\n", m.end()) + 1
+                return m
+            check(time.monotonic() < end, f"no /{pattern}/ within {timeout} s", self.out[-2000:])
+            self.pump(0.05)
+
+    def write(self, text):
+        self.p.stdin.write(text.encode() if isinstance(text, str) else text)
+        self.p.stdin.flush()
+
+    def cmd(self, text, expect="OK", timeout=15):
+        start = self.pos
+        self.write(text + "\n")
+        m = self.wait(r"^(OK|ERROR: .*)$", timeout)
+        check(m[1].startswith(expect), f"'{text}' answered {m[1]}", self.out[-1500:])
+        return self.out[start:m.start()]
+
+    def call(self, ids, expect="finished", timeout=60):
+        self.cmd("call {} {} {}".format(*ids))
+        return self.wait(rf"^\+CALL: ended, {expect}", timeout)
+
+    def stop(self):
+        self.p.stdin.close()
+        check(self.p.wait(5) == 0, "bad exit code", self.out[-2000:])
+
+
+def decode(data):
+    """IMA ADPCM in Python, independent of the C decoder."""
+    pred = idx = 0
+    out = []
+    for byte in data:
+        for n in (byte & 15, byte >> 4):
+            d = ((2 * (n & 7) + 1) * pack.STEP[idx]) >> 3
+            pred = max(-32768, min(32767, pred - d if n & 8 else pred + d))
+            idx = max(0, min(88, idx + pack.INDEX[n & 7]))
+            out.append(pred)
+    return struct.pack(f"<{len(out)}h", *out)
+
+
+def silence(ms):
+    return bytes(ms * 32)
+
+
+LIB, IMAGE = T / "library", T / "library.lfs"
+PCM = {}
+
+
+def message(ids, repeats=1, lead_in=1000):
+    """What the phone must hear, sample by sample. Unknown clips are skipped."""
+    clips = [PCM[k] for k in zip("ABC", ids) if k in PCM]
+    once = silence(200).join(clips)
+    return silence(lead_in) + silence(1500).join([once] * repeats)
+
+
+def heard_exactly(phone, ids, **kw):
+    want, got = message(ids, **kw), phone.heard()
+    check(got[:len(want)] == want, f"audio of {ids} differs", f"{len(got)} bytes heard, {len(want)} expected")
+    check(not any(got[len(want):]), f"noise after the message {ids}")
+
+
+# ---- tests, each with its own phone and device ----
+
+def test_filesystem():
+    d = Device(None, IMAGE)
+    files = {f"{f.parent.name}/{f.name}": f.stat().st_size for f in (LIB / "audio").glob("*/*.ima")}
+    tree = d.cmd("tree")
+    for name, size in files.items():
+        check(re.search(rf"{name.split('/')[1]} +{size}\n", tree), f"{name} missing from tree", tree)
+    check(f"4 folders, {len(files)} files" in tree, "tree totals", tree)
+    check(d.cmd("list").count(" ok\n") == len(files), "list")
+    d.cmd("cd audio/../audio/./C")
+    check("/audio/C\n" in d.cmd("pwd"), "cd and pwd")
+    check(d.cmd("ls").split() == [w for f in sorted((LIB / "audio/C").iterdir()) for w in (str(f.stat().st_size), f.name)], "ls")
+    d.cmd("cd ../../../..")
+    check(d.cmd("pwd") == "/\n", "cd stops at the root")
+    check(d.cmd("info A 1").split("\n", 1)[1] == d.cmd("info /audio/A/001.ima").split("\n", 1)[1], "info by number and by path")
+    dump = d.cmd("hexdump /audio/A/001.ima 16 4096")
+    data = bytes.fromhex("".join(l[10:57].replace(" ", "") for l in dump.splitlines()))
+    check(data == (LIB / "audio/A/001.ima").read_bytes()[16:16 + 4096], "hexdump")
+    d.cmd("ls /nope", "ERROR: no such")
+    d.cmd("cd /audio/A/001.ima", "ERROR: not a folder")
+    d.cmd("hexdump /audio", "ERROR: that is a folder")
+    d.cmd("call 1 2 1", "ERROR: the module is not ready")
+    d.stop()
+
+
+def test_bad_input():
+    d = Device(None, IMAGE)
+    d.cmd("frobnicate", "ERROR: unknown")
+    d.cmd("call", "ERROR: usage")
+    d.cmd("call 1 2", "ERROR: usage")
+    d.cmd("call 1 2 x", "ERROR: clip")
+    d.cmd("call 1 2 99999", "ERROR: clip")
+    d.cmd("call 1 2 -1", "ERROR: clip")
+    d.cmd("call 1 2 1 +48;AT", "ERROR: bad phone")
+    d.cmd("a b c d e f g h i j", "ERROR: too many")
+    d.cmd("x" * 500, "ERROR: line too long")
+    d.cmd("ls " + "a/" * 55, "ERROR")
+    d.cmd("hangup", "ERROR: no call")
+    d.cmd("rm A", "ERROR")
+    d.cmd("rm Z 1", "ERROR")
+    rnd = random.Random(3)
+    d.write(bytes(b for b in (rnd.randrange(256) for _ in range(5000)) if b not in (3, 4, 21)) + b"\n\n")
+    d.write("info A 1\n")
+    d.wait(r"^gap after 200 ms")                            # everything before this was answered too
+    d.wait(r"^OK$")
+    check("8 clips, 0 damaged" in d.cmd("list"), "still alive after random bytes")
+    d.stop()
+
+
+def test_combinations():
+    """Back-to-back calls with random clips, while the shell keeps the filesystem busy."""
+    ph = Phone("combo", "--auto-answer", 0.1)
+    d = Device(ph, IMAGE)
+    d.wait(r"\[module\] ready")
+    d.cmd("set repeats 1")
+    rnd = random.Random(1)
+    short = [i for (c, i) in PCM if c == "C" and len(PCM[c, i]) < 5 * 32000]
+    for n in range(14):
+        ids = (rnd.choice([1, 2, 3]), rnd.choice([1, 2, 3, 9]), rnd.choice(short))
+        d.cmd("call {} {} {}".format(*ids))
+        d.wait(r"^\+CALL: playing")
+        d.cmd("call 1 1 1", "ERROR: a call is in progress")
+        for c in rnd.sample(["list", "tree", "df", "hexdump /audio/C/001.ima 0 4096", "stats", "status", "help"], 4):
+            d.cmd(c)
+        d.wait(r"^\+CALL: ended, finished")
+        check(len(ph.recordings()) == n + 1, "one recording per call")
+        heard_exactly(ph, ids)
+    check("dropouts" not in d.out.replace("dropouts 0 ms", ""), "no dropouts", d.out[-1500:])
+    d.stop()
+    ph.stop()
+
+
+def clock(name, percent):
+    """The module's clock is off; pacing by incoming audio has to follow it."""
+    ph = Phone(name, "--auto-answer", 0.3, "--clock-percent", percent)
+    d = Device(ph, IMAGE)
+    d.wait(r"\[module\] ready")
+    d.call((1, 2, 1), timeout=90)
+    heard_exactly(ph, (1, 2, 1), repeats=2)
+    check("gaps 0, lost bytes 0" in (ph.dir / "phone.log").read_text(), "no gaps at the module")
+    d.stop()
+    ph.stop()
+
+
+def test_module_clock_fast():
+    clock("fast", 5)
+
+
+def test_module_clock_slow():
+    clock("slow", -5)
+
+
+def hangups(name, phone_args, delays, from_device):
+    ph = Phone(name, *phone_args)
+    d = Device(ph, IMAGE)
+    d.wait(r"\[module\] ready")
+    d.cmd("set repeats 1")
+    d.cmd("set lead-in 0")
+    for ms in delays:
+        if not from_device:
+            ph.stop()
+            ph.start("--auto-answer", 0.1, "--hangup-after", max(ms, 1) / 1000)
+            d.wait(r"\[module\] ready")
+        d.cmd("call 1 1 2")
+        mark = d.pos
+        if from_device:
+            time.sleep(ms / 1000)
+            d.write("hangup\n")
+            d.wait(r"^(OK|ERROR: no call)$")
+            d.pos = mark                                    # the message may have ended just before
+        d.wait(r"^\+CALL: ended", 10)
+        time.sleep(0.02)
+        d.pump(0)
+        d.pos = len(d.out)
+        check("idle" in d.cmd("status"), f"idle after a hang-up at {ms} ms")
+    if not from_device:
+        ph.stop()
+        ph.start("--auto-answer", 0.1)
+        d.wait(r"\[module\] ready")
+    d.call((1, 1, 2))                                       # nothing was left in a bad state
+    heard_exactly(ph, (1, 1, 2), lead_in=0)
+    d.stop()
+    ph.stop()
+
+
+def test_hangup_by_device():
+    hangups("hang1", ["--auto-answer", 0.1], [*range(0, 260, 8), 1000, 3000, 3500, 3700, 3800, 3900, 4000, 4100], True)
+
+
+def test_hangup_by_phone():
+    hangups("hang2", ["--auto-answer", 0.1], [1, 5, 20, 40, 80, 500, 3500, 3700, 3900], False)
+
+
+def test_not_answered():
+    ph = Phone("decline", "--auto-decline", 0.2)
+    d = Device(ph, IMAGE, "--ring-timeout", 1)
+    d.wait(r"\[module\] ready")
+    d.call((1, 1, 1), "declined")
+    ph.stop()
+    ph.start()
+    d.wait(r"\[module\] disconnected")
+    d.wait(r"\[module\] ready")
+    d.call((1, 1, 1), "no answer")
+    check("idle" in d.cmd("status") and not ph.recordings(), "nothing played")
+    d.stop()
+    ph.stop()
+
+
+def test_module_lost():
+    ph = Phone("lost", "--auto-answer", 0.1)
+    d = Device(ph, IMAGE)
+    d.wait(r"\[module\] ready")
+    d.cmd("call 1 2 1")
+    d.wait(r"^\+CALL: playing")
+    time.sleep(0.5)
+    ph.stop()
+    d.wait(r"^\+CALL: ended, module disconnected")
+    d.cmd("call 1 2 1", "ERROR: the module is not ready")
+    ph.start("--auto-answer", 0.1)
+    d.wait(r"\[module\] ready")
+    d.cmd("set repeats 1")
+    d.call((3, 3, 2))
+    heard_exactly(ph, (3, 3, 2))
+    d.stop()
+    ph.stop()
+
+
+def test_flash_busy():
+    ph = Phone("busy", "--auto-answer", 0.1)
+    d = Device(ph, IMAGE)
+    d.wait(r"\[module\] ready")
+    d.cmd("set repeats 1")
+    for at in (0.2, 1.2, 2.1):                              # 600 ms: the buffers cover it
+        d.cmd("call 1 2 2")
+        d.wait(r"^\+CALL: playing")
+        time.sleep(at)
+        d.cmd("sim flash-busy 600")
+        d.write("list\n")                                   # a task that waits for the flash, holding the store
+        d.wait(r"^\+CALL: ended, finished")
+        d.pos = len(d.out)
+        heard_exactly(ph, (1, 2, 2))
+    check("of dropouts" not in d.out, "600 ms is covered", d.out[-1500:])
+    d.cmd("call 1 2 2")
+    d.wait(r"^\+CALL: playing")
+    time.sleep(1.2)
+    d.cmd("sim flash-busy 1500")
+    d.wait(r"^\+CALL: ended, finished")
+    ms = int(d.wait(r"^\+CALL: (\d+) ms of dropouts")[1])
+    want, got = message((1, 2, 2)), ph.heard()
+    tail = want[-32000:]
+    check(400 < ms < 1500 and tail in got, "the audio after a dropout is intact", f"{ms} ms")
+    d.stop()
+    ph.stop()
+
+
+def changed_library(name):
+    """A library where B3 holds other audio and B4 is new."""
+    out = T / name
+    for f in (LIB / "audio").glob("*/*.ima"):
+        (out / "audio" / f.parent.name).mkdir(parents=True, exist_ok=True)
+        (out / "audio" / f.parent.name / f.name).write_bytes(f.read_bytes())
+    for target, source in (("B/003", "A/002"), ("B/004", "C/002")):
+        (out / f"audio/{target}.ima").write_bytes((LIB / f"audio/{source}.ima").read_bytes())
+    return out
+
+
+def test_damage_and_upload():
+    ph = Phone("upload", "--auto-answer", 0.1)
+    d = Device(ph, IMAGE)
+    d.wait(r"\[module\] ready")
+    d.cmd("set repeats 1")
+    d.cmd("sim corrupt B 2")
+    check("8 clips, 1 damaged" in d.cmd("list"), "list finds the damage")
+    d.cmd("call 1 2 2")
+    d.wait(r"^\+CALL: 1 clip\(s\) missing or damaged, skipped")
+    d.wait(r"^\+CALL: ended, finished")
+    heard_exactly(ph, (1, 99, 2))
+
+    new = changed_library("changed")                        # the upload starts first, then a call interrupts it
+    d.cmd(f"sim sync {new}")
+    d.cmd("call 1 1 2")
+    d.wait(r"^\+UPLOAD: paused")
+    d.cmd("rm A 3", "ERROR: clips are in use")
+    d.wait(r"^\+CALL: ended, finished")
+    heard_exactly(ph, (1, 1, 2))
+    d.wait(r"^\+UPLOAD: done, 3 sent, 6 unchanged, 0 failed", 30)
+    check("9 clips, 0 damaged" in d.cmd("list"), "repaired and complete")
+    d.cmd("call 1 4 2")
+    d.wait(r"^\+CALL: ended, finished")
+    want = silence(1000) + silence(200).join([PCM["A", 1], PCM["C", 2], PCM["C", 2]])
+    check(ph.heard()[:len(want)] == want, "the new clip plays")
+    d.cmd("rm B 4")
+    d.cmd(f"sim save {T / 'saved.lfs'}")
+    subprocess.run(["littlefs-python", "extract", str(T / "saved.lfs"), str(T / "saved"), "--block-size", "4096",
+                    "--name-max", "31"], check=True, stdout=subprocess.DEVNULL)
+    (new / "audio/B/004.ima").unlink()
+    files = lambda root: {f.relative_to(root): f.read_bytes() for f in root.rglob("*.ima")}
+    check(files(T / "saved") == files(new), "a saved partition opens with littlefs-python")
+    d.stop()
+    ph.stop()
+
+
+def test_power_cuts():
+    d = Device(None, IMAGE, "--timing", "off")
+    new = changed_library("cuts")
+    for n in [*range(0, 60, 4), 80, 100, 120]:
+        d.cmd("rm B 4", "")                                 # make work for the next upload
+        d.cmd("sim corrupt B 3", "")
+        d.cmd(f"sim power-cut {n}")
+        d.cmd(f"sim sync {new}")
+        m = d.wait(r"^(\[boot\] restarted after a power cut|\+UPLOAD: done)", 30)
+        if m[1].startswith("[boot]"):
+            d.wait(r"^\[boot\] littlefs mounted")
+        damaged = re.search(r"(\d+) clips, (\d+) damaged", d.cmd("list"))
+        check(int(damaged[1]) >= 8 and int(damaged[2]) <= 1, f"after a cut at write {n}", damaged[0])
+        d.cmd("sim power-cut 100000")                       # disarm
+        d.cmd(f"sim sync {new}")
+        d.wait(r"^\+UPLOAD: done, \d+ sent, \d+ unchanged, 0 failed", 30)
+        check("9 clips, 0 damaged" in d.cmd("list"), f"upload completes after a cut at write {n}")
+    check(d.out.count("power lost during a flash write") >= 10, "the power really failed")
+    d.stop()
+
+
+def test_reboot_during_call():
+    ph = Phone("reboot", "--auto-answer", 0.1)
+    d = Device(ph, IMAGE)
+    d.wait(r"\[module\] ready")
+    d.cmd("rm A 3")
+    for _ in range(3):
+        d.cmd("call 1 2 1")
+        d.wait(r"^\+CALL: playing")
+        time.sleep(0.4)
+        d.write("sim reboot\n")
+        d.wait(r"^\[boot\] restarted")
+        d.wait(r"^\[module\] ready")
+    check("7 clips, 0 damaged" in d.cmd("list"), "flash keeps its contents across a reboot")
+    d.cmd("set repeats 1")
+    d.call((2, 1, 2))
+    heard_exactly(ph, (2, 1, 2))
+    check((ph.dir / "phone.log").read_text().count("hung up by the device") == 4, "the old call is ended after a reboot")
+    d.stop()
+    ph.stop()
+
+
+def test_unreadable_image():
+    (T / "junk.lfs").write_bytes(os.urandom(200000))
+    ph = Phone("junk", "--auto-answer", 0.1)
+    d = Device(ph, T / "junk.lfs")
+    d.wait(r"littlefs does not mount")
+    d.wait(r"\[module\] ready")
+    d.cmd("ls", "ERROR: littlefs is not mounted")
+    d.call((1, 1, 1))
+    check(any(ph.heard()[32000:]), "the fallback tone plays")
+    d.stop()
+    ph.stop()
+
+
+def test_terminal():
+    """As a person sees it: prompt, echo, editing, history, and events that do not garble the line."""
+    ph = Phone("tty", "--auto-answer", 0.3)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(str(DEVICE), [str(DEVICE), "--fs", str(IMAGE), *ph.ports])
+    seen = ""
+
+    def until(text, timeout=10):
+        nonlocal seen
+        end = time.monotonic() + timeout
+        while text not in seen:
+            check(time.monotonic() < end, f"{text!r} not on screen", repr(seen[-1500:]))
+            if select.select([fd], [], [], 0.05)[0]:
+                seen += os.read(fd, 65536).decode(errors="replace")
+        before, seen = seen.split(text, 1)
+        return before
+
+    until("[module] ready")
+    until("gsm:/> ")
+    os.write(fd, b"cd audiox\x7f\r")
+    until("cd audiox\b \b\r\n")
+    until("gsm:/audio> ")
+    os.write(fd, b"pwd\r")
+    until("/audio\r\nOK\r\n")
+    until("gsm:/audio> ")
+    os.write(fd, b"\x1b[A\x1b[A")                           # up twice: cd audio
+    until("gsm:/audio> cd audio")
+    os.write(fd, b"\x03")
+    until("gsm:/audio> ")
+    os.write(fd, b"call 1 1 2\r")
+    until("+CALL: dialling")
+    until("gsm:/audio> ")
+    os.write(fd, b"stat")                                   # half a command when the event arrives
+    until("+CALL: answered\r\n")
+    until("gsm:/audio> stat")
+    os.write(fd, b"us\r")
+    until("to +48000000000")
+    os.write(fd, b"hangup\r")
+    until("+CALL: ended, hung up by device")
+    os.write(fd, b"\x04")
+    check(os.waitpid(pid, 0)[1] == 0, "Ctrl-D exits")
+    os.close(fd)
+    ph.stop()
+
+
+def test_uart_pty():
+    ph = Phone("uart", "--auto-answer", 0.1)
+    p = subprocess.Popen([str(DEVICE), "--fs", str(IMAGE), "--uart", "pty", *ph.ports], stdout=subprocess.PIPE, text=True)
+    path = re.search(r"UART on (\S+)", p.stdout.readline())[1]
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+    seen = b""
+
+    def until(text):
+        nonlocal seen
+        end = time.monotonic() + 15
+        while text not in seen:
+            check(time.monotonic() < end, f"{text!r} not on the UART", repr(seen[-800:]))
+            if select.select([fd], [], [], 0.05)[0]:
+                seen += os.read(fd, 65536)
+        seen = seen.split(text, 1)[1]
+
+    until(b"[module] ready")
+    os.write(fd, b"set repeats 1\rcall 1 1 2\r")
+    until(b"+CALL: ended, finished")
+    heard_exactly(ph, (1, 1, 2))
+    os.write(fd, b"sim reboot\r")
+    until(b"[boot] restarted")
+    until(b"[module] ready")                                # same port after a reboot
+    p.terminate()
+    check(p.wait(5) == 0, "clean exit")
+    os.close(fd)
+    ph.stop()
+
+
+if __name__ == "__main__":
+    r = subprocess.run([sys.executable, str(ROOT / "tools/pack.py"), str(ROOT / "clips"), str(LIB)], capture_output=True, text=True)
+    check(r.returncode == 0, "packing the sample clips", r.stdout + r.stderr)
+    for f in (LIB / "audio").glob("*/*.ima"):
+        PCM[f.parent.name, int(f.stem)] = decode(f.read_bytes()[16:])
+    tests = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_")}
+    if len(sys.argv) > 1:
+        tests = {k: tests[k] for k in sys.argv[1:]}
+    failed = 0
+    with ThreadPoolExecutor(6) as ex:
+        jobs = {k: ex.submit(v) for k, v in tests.items()}
+        for k, f in jobs.items():
+            try:
+                f.result()
+                print(f"ok {k.replace('_', ' ')}", flush=True)
+            except BaseException as e:
+                failed += 1
+                print(f"FAIL {k}: {type(e).__name__}: {e}", flush=True)
+    subprocess.run(["pkill", "-P", str(os.getpid())])
+    sys.exit(f"{failed} test(s) failed" if failed else print("all device tests passed"))

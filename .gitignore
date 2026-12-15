@@ -5,3 +5,7 @@ test_core
 library/
 /*.wav
 *.o
+gsm_device
+gsm_device_san
+calls/
+__pycache__/

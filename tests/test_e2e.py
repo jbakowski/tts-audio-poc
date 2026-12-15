@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""End-to-end tests: real files -> packer -> littlefs image -> C player -> simulated call."""
-import os, re, struct, subprocess, sys, tempfile, wave
-from concurrent.futures import ThreadPoolExecutor
+"""End-to-end tests: real files -> packer -> littlefs image -> C player -> WAV file."""
+import os, struct, subprocess, sys, tempfile, wave
 from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-POC, PACK, MODULE = ROOT / "gsm_poc", ROOT / "tools/pack.py", ROOT / "tools/fake_module.py"
+POC, PACK = ROOT / "gsm_poc", ROOT / "tools/pack.py"
 tmp_dir = tempfile.TemporaryDirectory()
 T = Path(tmp_dir.name)
 
@@ -109,35 +108,4 @@ check(r.returncode != 0 and r.stdout.count("REJECTED") == 4 and not (T / "bad-ou
       "damaged, silent, too long and misnamed files are rejected")
 
 
-# 4. Simulated calls, in parallel
-def call(name, pace, *module_args):
-    at, pcm, out = T / f"{name}.at", T / f"{name}.pcm", T / f"{name}.wav"
-    m = subprocess.Popen([sys.executable, str(MODULE), "--at", str(at), "--pcm", str(pcm), "--wav", str(out),
-                          *map(str, module_args)], stdout=subprocess.PIPE, text=True)
-    m.stdout.readline()
-    s = run(POC, "stream", img, 1, 3, 2, at, pcm, "+48000000000", pace)
-    log = m.communicate(timeout=30)[0]
-    bad = [int(x) for x in re.search(r"underruns (\d+), overflow bytes (\d+)", log).groups()]
-    return s.stdout, bad, wav(out)
-
-
-jobs = {"normal": ("rx",), "fast": ("rx", "--clock-percent", 5), "slow": ("rx", "--clock-percent", -5),
-        "timer_fast": ("timer", "--clock-percent", 5), "timer_slow": ("timer", "--clock-percent", -5),
-        "hangup": ("rx", "--hangup-after", 3), "lost": ("rx", "--drop-byte-at", 60001)}
-with ThreadPoolExecutor(len(jobs)) as ex:
-    res = {k: f.result() for k, f in {k: ex.submit(call, k, *v) for k, v in jobs.items()}.items()}
-
-for k, label in (("normal", "nominal clock"), ("fast", "module clock 5% fast"), ("slow", "module clock 5% slow")):
-    out, bad_, heard = res[k]
-    check(bad_ == [0, 0] and heard[:len(expected)] == expected, f"paced by incoming audio, {label}: call is bit-exact")
-check(res["timer_fast"][1][0] > 0, "paced by a timer, module 5% fast: dropouts, as expected",
-      f"{res['timer_fast'][1][0]} underruns")
-check(res["timer_slow"][1][1] > 0, "paced by a timer, module 5% slow: audio lost, as expected",
-      f"{res['timer_slow'][1][1]} bytes")
-check("remote hung up" in res["hangup"][0], "hang-up during playback ends the stream cleanly")
-heard = np.frombuffer(res["lost"][2][60800:len(expected) - 1280], "<i2").astype(float)
-want = np.frombuffer(expected[60800:len(expected) - 1280], "<i2").astype(float)
-heard = heard[:len(want)]
-err = np.sqrt(np.mean((heard - want[:len(heard)]) ** 2)) / np.sqrt(np.mean(want ** 2))
-check(err > 1, "one lost byte ruins everything after it, as expected", f"error {err:.0f}x the signal")
 print("all end-to-end tests passed")

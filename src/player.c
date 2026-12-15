@@ -5,6 +5,9 @@
 #define MS_TO_FRAMES(ms)  (((uint32_t)(ms) + 19u) / 20u)
 #define FALLBACK_FRAMES   100u
 
+__attribute__((weak)) void player_lock(void) {}
+__attribute__((weak)) void player_unlock(void) {}
+
 static void enter_clip(player_t *p, uint8_t i)
 {
     p->seg = SEG_CLIP;
@@ -73,7 +76,7 @@ void player_stop(player_t *p)
 }
 
 /* One short read per call, so other users of the bus get a turn. */
-static bool read_ahead(player_t *p)
+bool player_read_ahead(player_t *p)
 {
     if (p->clip_count == 0 || p->rd_round >= p->cfg.repeats || p->read_failed) return false;
     if (flash_is_busy()) return false;                   /* never start a read that would wait */
@@ -134,38 +137,62 @@ static bool decode_frame(player_t *p, int16_t pcm[FRAME_SAMPLES])
     return true;
 }
 
-void player_service(player_t *p)
+bool player_decode(player_t *p)
 {
     int16_t pcm[FRAME_SAMPLES];
+    bool progress = false;
+    for (;;) {
+        player_lock();
+        const uint32_t room = RING_BYTES - p->ring_count;
+        const uint32_t head = (p->ring_tail + p->ring_count) % RING_BYTES;      /* pulls do not move it */
+        player_unlock();
+        if (room < FRAME_PCM_BYTES || !decode_frame(p, pcm)) return progress;
+
+        /* The USB side may pull partial frames, so a frame can wrap. */
+        const uint32_t first = RING_BYTES - head < FRAME_PCM_BYTES ? RING_BYTES - head : FRAME_PCM_BYTES;
+        memcpy(p->ring + head, pcm, first);
+        memcpy(p->ring, (uint8_t *)pcm + first, FRAME_PCM_BYTES - first);
+        player_lock();
+        p->ring_count += FRAME_PCM_BYTES;
+        player_unlock();
+        progress = true;
+    }
+}
+
+void player_service(player_t *p)
+{
     bool progress;
     do {
-        progress = read_ahead(p);
-        while (RING_BYTES - p->ring_count >= FRAME_PCM_BYTES && decode_frame(p, pcm)) {
-            /* The USB side may pull partial frames, so a frame can wrap. */
-            uint32_t head = (p->ring_tail + p->ring_count) % RING_BYTES;
-            uint32_t first = RING_BYTES - head < FRAME_PCM_BYTES ? RING_BYTES - head : FRAME_PCM_BYTES;
-            memcpy(p->ring + head, pcm, first);
-            memcpy(p->ring, (uint8_t *)pcm + first, FRAME_PCM_BYTES - first);
-            p->ring_count += FRAME_PCM_BYTES;
-            progress = true;
-        }
+        progress = player_read_ahead(p);
+        progress |= player_decode(p);
     } while (progress);
 }
 
 void player_pull(player_t *p, uint8_t *out, size_t len)
 {
-    uint32_t n = len < p->ring_count ? (uint32_t)len : p->ring_count;
-    uint32_t first = RING_BYTES - p->ring_tail < n ? RING_BYTES - p->ring_tail : n;
-    bool done = p->seg == SEG_DONE;
+    player_lock();
+    const uint32_t n = len < p->ring_count ? (uint32_t)len : p->ring_count;
+    const uint32_t tail = p->ring_tail;
+    const bool done = p->seg == SEG_DONE;
+    player_unlock();
 
-    memcpy(out, p->ring + p->ring_tail, first);
+    const uint32_t first = RING_BYTES - tail < n ? RING_BYTES - tail : n;
+    memcpy(out, p->ring + tail, first);
     memcpy(out + first, p->ring, n - first);
-    p->ring_tail = (p->ring_tail + n) % RING_BYTES;
+    player_lock();
+    p->ring_tail = (tail + n) % RING_BYTES;
     p->ring_count -= n;
-    if (n < len) {
-        memset(out + n, 0, len - n);
-        if (!done) p->underrun_bytes += (uint32_t)(len - n);
-    }
+    if (n < len && !done) p->underrun_bytes += (uint32_t)(len - n);
+    player_unlock();
+    if (n < len) memset(out + n, 0, len - n);
+}
+
+uint32_t player_buffered_ms(player_t *p)
+{
+    player_lock();
+    const uint32_t n = p->ring_count;
+    player_unlock();
+    return n / 32u;
 }
 
 bool player_finished(const player_t *p)

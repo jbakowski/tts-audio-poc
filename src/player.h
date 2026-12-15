@@ -1,8 +1,7 @@
 /* Plays one A, one B and one C clip as a single message, through two buffers:
  *   flash -> read-ahead (encoded) -> decode -> PCM ring -> USB
- * player_service() is the decoder task's work, player_pull() the USB task's.
- * The POC runs them in one thread. On FreeRTOS the ring needs a stream buffer or
- * a critical section around its counters. */
+ * player_read_ahead() and player_decode() are the decoder task's work, player_pull() the USB
+ * task's. Only read-ahead touches the clip store, so decoding goes on while another task holds it. */
 #ifndef PLAYER_H
 #define PLAYER_H
 #include <stdbool.h>
@@ -44,7 +43,7 @@ typedef struct {
 
     /* USB side. */
     uint8_t  ring[RING_BYTES];
-    uint32_t ring_tail, ring_count;
+    uint32_t ring_tail, ring_count;                      /* shared: only under player_lock() */
 
     uint32_t missing_clips;                              /* diagnostics */
     uint32_t underrun_bytes;
@@ -56,9 +55,16 @@ typedef struct {
  * player_t must be zeroed before its first use. */
 void player_start(player_t *p, clip_store_t *store, const uint16_t ids[PLAYER_CLIPS],
                   const player_config_t *cfg);
-void player_service(player_t *p);
+bool player_read_ahead(player_t *p);                     /* one short read; false when there is nothing to do */
+bool player_decode(player_t *p);                         /* fills the ring; false when nothing was added */
+void player_service(player_t *p);                        /* both, until neither makes progress */
+uint32_t player_buffered_ms(player_t *p);                /* PCM ready to send */
 /* Fills exactly len bytes (len must be even), adding silence if the ring runs dry. */
 void player_pull(player_t *p, uint8_t *out, size_t len);
 bool player_finished(const player_t *p);
 void player_stop(player_t *p);                           /* after the message, or on hang-up */
+
+/* Guards the ring counters. They do nothing by default; the FreeRTOS build replaces them. */
+void player_lock(void);
+void player_unlock(void);
 #endif

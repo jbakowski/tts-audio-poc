@@ -6,9 +6,13 @@ SAN      = -fsanitize=address,undefined
 CORE     = $(wildcard src/*.c) host/flash_sim.c
 HEADERS  = $(wildcard src/*.h host/*.h $(LFS_DIR)/*.h)
 LFS_SRC  = $(LFS_DIR)/lfs.c $(LFS_DIR)/lfs_util.c
+RTOS     = third_party/FreeRTOS-Kernel
+RTOS_SRC = $(wildcard $(RTOS)/*.c $(RTOS)/portable/Posix/*.c $(RTOS)/portable/Posix/utils/*.c $(RTOS)/portable/MemMang/*.c)
+RTOS_INC = -isystem $(RTOS)/include -isystem $(RTOS)/portable/Posix -Idevice
+DEVICE   = $(wildcard device/*.c)
 ID      ?= 1 2 1
 
-all: gsm_poc
+all: gsm_poc gsm_device
 
 liblfs.o: $(LFS_SRC) $(HEADERS)
 	$(CC) -std=c11 -O2 -g $(DEFS) -r -nostdlib $(LFS_SRC) -o $@
@@ -18,6 +22,16 @@ liblfs_san.o: $(LFS_SRC) $(HEADERS)
 
 gsm_poc: host/main.c $(CORE) $(HEADERS) liblfs.o
 	$(CC) $(CFLAGS) $(CORE) host/main.c liblfs.o -o $@
+
+librtos.o: $(RTOS_SRC) $(wildcard $(RTOS)/include/*.h) device/FreeRTOSConfig.h
+	$(CC) -std=gnu11 -O2 -g $(RTOS_INC) -r -nostdlib $(RTOS_SRC) -o $@
+
+# The simulated device: the same player and clip store, as FreeRTOS tasks.
+gsm_device: $(DEVICE) $(wildcard device/*.h) $(CORE) $(HEADERS) liblfs.o librtos.o
+	$(CC) $(CFLAGS) $(RTOS_INC) $(DEVICE) $(CORE) liblfs.o librtos.o -pthread -o $@
+
+gsm_device_san: $(DEVICE) $(wildcard device/*.h) $(CORE) $(HEADERS) liblfs_san.o librtos.o
+	$(CC) $(CFLAGS) $(SAN) $(RTOS_INC) $(DEVICE) $(CORE) liblfs_san.o librtos.o -pthread -o $@
 
 test_core: tests/test_core.c $(CORE) $(HEADERS) liblfs_san.o
 	$(CC) $(CFLAGS) $(SAN) $(CORE) tests/test_core.c liblfs_san.o -o $@
@@ -33,12 +47,21 @@ message.wav: gsm_poc library.lfs
 	./gsm_poc image flash.img library.lfs
 	./gsm_poc play flash.img $(ID) $@
 
-test: gsm_poc test_core
+test: gsm_poc gsm_device test_core
 	./test_core
 	python3 tests/test_e2e.py
+	python3 tests/test_device.py
 
-.PHONY: all samples test listen
+# The device tests again with address and undefined-behaviour checks.
+test-san: gsm_device_san
+	GSM_DEVICE=gsm_device_san python3 tests/test_device.py
+
+.PHONY: all samples test test-san listen sim
 
 # Telephone bandwidth only (300-3400 Hz at 8 kHz). Real calls also apply a speech codec such as AMR.
 listen: message.wav
 	ffmpeg -v error -y -i message.wav -af highpass=f=300,lowpass=f=3400,aresample=8000 message-narrowband.wav
+
+# The interactive simulator: device and phone side by side.
+sim: gsm_device library.lfs
+	@tools/sim.sh library.lfs

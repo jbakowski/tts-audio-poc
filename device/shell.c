@@ -1,0 +1,463 @@
+/* UART commands. Every command ends with OK or ERROR: reason; lines starting with + or [ come on
+ * their own, from other tasks. */
+#include "device.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "flash_sim.h"
+
+#define PATH_SIZE 96u
+#define MAX_ARGS  6
+
+char shell_cwd[PATH_SIZE] = "/";
+
+static void ok(void) { console_line("OK"); }
+static void error(const char *why) { console_line("ERROR: %s", why); }
+
+static const char *lfs_error(int err)
+{
+    switch (err) {
+    case LFS_ERR_NOENT:       return "no such file or folder";
+    case LFS_ERR_NOTDIR:      return "not a folder";
+    case LFS_ERR_ISDIR:       return "that is a folder";
+    case LFS_ERR_NAMETOOLONG: return "name too long";
+    case LFS_ERR_CORRUPT:     return "filesystem is damaged";
+    default:                  return "filesystem error";
+    }
+}
+
+static bool parse_number(const char *s, unsigned long max, uint32_t *out)
+{
+    char *end;
+    const unsigned long v = strtoul(s, &end, 0);
+    if (*s < '0' || *s > '9' || *end || v > max) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
+/* Absolute path without "." and "..". */
+static bool resolve(char out[PATH_SIZE], const char *arg)
+{
+    char in[PATH_SIZE * 2];
+    if (snprintf(in, sizeof in, "%s/%s", arg[0] == '/' ? "" : shell_cwd, arg) >= (int)sizeof in) return false;
+    size_t len = 0;
+    for (const char *p = in; *p; ) {
+        while (*p == '/') p++;
+        const char *q = p;
+        while (*q && *q != '/') q++;
+        const size_t n = (size_t)(q - p);
+        if (n == 2 && p[0] == '.' && p[1] == '.') {
+            while (len && out[len - 1] != '/') len--;
+            if (len) len--;
+        } else if (n && !(n == 1 && p[0] == '.')) {
+            if (len + n + 2 > PATH_SIZE) return false;
+            out[len++] = '/';
+            memcpy(out + len, p, n);
+            len += n;
+        }
+        p = q;
+    }
+    if (len == 0) out[len++] = '/';
+    out[len] = 0;
+    return true;
+}
+
+static bool need_fs(void)
+{
+    if (store.mounted) return true;
+    error("littlefs is not mounted");
+    return false;
+}
+
+/* Only one entry is read per lock, so a listing never holds up the decoder while it prints. */
+static int dir_next(lfs_dir_t *d, struct lfs_info *info)
+{
+    int r;
+    do {
+        storage_lock(UINT32_MAX);
+        r = lfs_dir_read(&store.lfs, d, info);
+        storage_unlock();
+    } while (r > 0 && (!strcmp(info->name, ".") || !strcmp(info->name, "..")));
+    return r;
+}
+
+static int dir_open(lfs_dir_t *d, const char *path)
+{
+    storage_lock(UINT32_MAX);
+    const int r = lfs_dir_open(&store.lfs, d, path);
+    storage_unlock();
+    return r;
+}
+
+static void dir_close(lfs_dir_t *d)
+{
+    storage_lock(UINT32_MAX);
+    (void)lfs_dir_close(&store.lfs, d);
+    storage_unlock();
+}
+
+/* ---- calls ---- */
+
+static void cmd_call(int argc, char **argv)
+{
+    event_t e = { .type = EV_START };
+    if (argc < 4 || argc > 5) { error("usage: call A B C [number]"); return; }
+    for (int i = 0; i < 3; i++) {
+        uint32_t v;
+        const char *s = argv[i + 1];
+        if (*s == "ABC"[i] || *s == "abc"[i]) s++;           /* A1 B2 C1 works too */
+        char digits[8];
+        snprintf(digits, sizeof digits, "%s", s);
+        while (digits[0] == '0' && digits[1]) memmove(digits, digits + 1, strlen(digits));   /* 001 is 1, not octal */
+        if (strlen(s) > 5 || !parse_number(digits, 65535, &v)) { error("clip numbers are 0 to 65535"); return; }
+        e.ids[i] = (uint16_t)v;
+    }
+    const char *number = argc == 5 ? argv[4] : "+48000000000";
+    const size_t len = strlen(number);
+    if (len < 3 || len > 20 || strspn(number + (*number == '+'), "0123456789") != len - (*number == '+')) {
+        error("bad phone number");
+        return;
+    }
+    strcpy(e.number, number);
+    switch (call_request(&e)) {
+    case REPLY_NO_MODULE: error("the module is not ready"); break;
+    case REPLY_BUSY:      error("a call is in progress"); break;
+    default:              ok(); break;
+    }
+}
+
+static void cmd_hangup(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    event_t e = { .type = EV_HANGUP };
+    if (call_request(&e) == REPLY_OK) ok(); else error("no call");
+}
+
+static void cmd_status(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    const call_status_t s = call_status();
+    const audio_stats_t a = audio_stats();
+    if (!s.active) {
+        console_line("%s", s.state);
+    } else {
+        console_line("%s for %u.%u s: A%u B%u C%u to %s", s.state, (unsigned)(s.state_ms / 1000u),
+                     (unsigned)(s.state_ms / 100u % 10u), s.ids[0], s.ids[1], s.ids[2], s.number);
+        console_line("PCM buffer %u ms, lowest %u ms, dropouts %u ms", (unsigned)a.buffered_ms,
+                     (unsigned)a.lowest_buffer_ms, (unsigned)a.underrun_ms);
+    }
+    ok();
+}
+
+static void cmd_set(int argc, char **argv)
+{
+    uint32_t v;
+    if (argc == 3 && !strcmp(argv[1], "repeats") && parse_number(argv[2], 10, &v) && v) audio_config.repeats = (uint8_t)v;
+    else if (argc == 3 && !strcmp(argv[1], "lead-in") && parse_number(argv[2], 10000, &v)) audio_config.lead_in_ms = (uint16_t)v;
+    else if (argc == 3 && !strcmp(argv[1], "repeat-gap") && parse_number(argv[2], 10000, &v)) audio_config.repeat_gap_ms = (uint16_t)v;
+    else if (argc != 1) { error("usage: set repeats 1-10 | set lead-in MS | set repeat-gap MS"); return; }
+    console_line("repeats %u, lead-in %u ms, repeat-gap %u ms", audio_config.repeats, audio_config.lead_in_ms,
+                 audio_config.repeat_gap_ms);
+    ok();
+}
+
+/* ---- clips ---- */
+
+static bool parse_clip(const char *name, uint16_t *id)
+{
+    uint32_t v = 0;
+    const char *p = name;
+    for (; *p >= '0' && *p <= '9' && v < 100000u; p++) v = v * 10u + (uint32_t)(*p - '0');
+    if (p == name || v > 65535u || strcmp(p, ".ima")) return false;
+    *id = (uint16_t)v;
+    return true;
+}
+
+static void cmd_list(int argc, char **argv)
+{
+    static clip_reader_t r;
+    (void)argc; (void)argv;
+    unsigned count = 0, bad = 0;
+    if (!need_fs()) return;
+    for (uint8_t c = 'A'; c <= 'C'; c++) {
+        char path[16];
+        lfs_dir_t d;
+        struct lfs_info info;
+        snprintf(path, sizeof path, "/audio/%c", c);
+        if (dir_open(&d, path)) continue;
+        while (dir_next(&d, &info) > 0) {
+            uint16_t id;
+            if (info.type != LFS_TYPE_REG || !parse_clip(info.name, &id)) continue;
+            clip_header_t h = { .frame_count = 0 };
+            const store_status_t st = storage_check(&r, c, id, &h);
+            const uint32_t ms = h.frame_count * 20u;
+            console_line("%c %5u  %3u.%02u s  %7u bytes  %s", c, id, (unsigned)(ms / 1000u), (unsigned)(ms % 1000u / 10u),
+                         (unsigned)info.size, st == STORE_OK ? "ok" : "DAMAGED");
+            count++;
+            if (st != STORE_OK) bad++;
+        }
+        dir_close(&d);
+    }
+    console_line("%u clips, %u damaged", count, bad);
+    ok();
+}
+
+static void cmd_rm(int argc, char **argv)
+{
+    uint32_t id;
+    if (!need_fs()) return;
+    if (argc != 3 || strlen(argv[1]) != 1 || !parse_number(argv[2], 65535, &id)) { error("usage: rm A 4"); return; }
+    const char c = argv[1][0] >= 'a' ? (char)(argv[1][0] - 32) : argv[1][0];
+    storage_lock(UINT32_MAX);
+    const store_status_t st = clip_remove(&store, (uint8_t)c, (uint16_t)id);
+    storage_unlock();
+    if (st == STORE_OK) ok();
+    else error(st == STORE_NOT_FOUND ? "no such clip" : st == STORE_IN_USE ? "clips are in use" : "filesystem error");
+}
+
+/* ---- filesystem ---- */
+
+static void cmd_cd(int argc, char **argv)
+{
+    char path[PATH_SIZE];
+    struct lfs_info info;
+    if (!need_fs()) return;
+    if (argc > 2 || !resolve(path, argc == 2 ? argv[1] : "/")) { error("usage: cd [folder]"); return; }
+    storage_lock(UINT32_MAX);
+    int r = lfs_stat(&store.lfs, path, &info);
+    storage_unlock();
+    if (r == 0 && info.type != LFS_TYPE_DIR) r = LFS_ERR_NOTDIR;
+    if (r) { error(lfs_error(r)); return; }
+    strcpy(shell_cwd, path);
+    ok();
+}
+
+static void cmd_pwd(int argc, char **argv) { (void)argc; (void)argv; console_line("%s", shell_cwd); ok(); }
+
+static void cmd_ls(int argc, char **argv)
+{
+    char path[PATH_SIZE];
+    lfs_dir_t d;
+    struct lfs_info info;
+    if (!need_fs()) return;
+    if (argc > 2 || !resolve(path, argc == 2 ? argv[1] : ".")) { error("usage: ls [path]"); return; }
+    int r = dir_open(&d, path);
+    if (r == LFS_ERR_NOTDIR) {                                /* a single file */
+        storage_lock(UINT32_MAX);
+        r = lfs_stat(&store.lfs, path, &info);
+        storage_unlock();
+        if (r == 0) { console_line("%8u  %s", (unsigned)info.size, info.name); ok(); return; }
+    }
+    if (r) { error(lfs_error(r)); return; }
+    while ((r = dir_next(&d, &info)) > 0) {
+        if (info.type == LFS_TYPE_DIR) console_line("     dir  %s/", info.name);
+        else console_line("%8u  %s", (unsigned)info.size, info.name);
+    }
+    dir_close(&d);
+    if (r < 0) error(lfs_error(r)); else ok();
+}
+
+typedef struct { unsigned files, folders; uint32_t bytes; } totals_t;
+
+static int tree(char *path, int depth, totals_t *t)
+{
+    lfs_dir_t d;
+    struct lfs_info info;
+    const size_t len = strlen(path);
+    int r = dir_open(&d, path);
+    if (r) return r;
+    while ((r = dir_next(&d, &info)) > 0) {
+        if (info.type == LFS_TYPE_REG) {
+            console_line("%*s%-*s %8u", depth * 2, "", 28 - depth * 2, info.name, (unsigned)info.size);
+            t->files++;
+            t->bytes += info.size;
+            continue;
+        }
+        console_line("%*s%s/", depth * 2, "", info.name);
+        t->folders++;
+        if (depth >= 8 || len + strlen(info.name) + 2 > PATH_SIZE) { console_line("%*s...", depth * 2 + 2, ""); continue; }
+        snprintf(path + len, PATH_SIZE - len, "%s%s", path[len - 1] == '/' ? "" : "/", info.name);
+        r = tree(path, depth + 1, t);
+        path[len] = 0;
+        if (r < 0) break;
+    }
+    dir_close(&d);
+    return r;
+}
+
+static void cmd_tree(int argc, char **argv)
+{
+    char path[PATH_SIZE];
+    totals_t t = { 0, 0, 0 };
+    if (!need_fs()) return;
+    if (argc > 2 || !resolve(path, argc == 2 ? argv[1] : ".")) { error("usage: tree [folder]"); return; }
+    console_line("%s", path);
+    const int r = tree(path, 1, &t);
+    if (r < 0) { error(lfs_error(r)); return; }
+    console_line("%u folders, %u files, %u bytes", t.folders, t.files, (unsigned)t.bytes);
+    ok();
+}
+
+static void cmd_df(int argc, char **argv)
+{
+    uint32_t used = 0;
+    const uint32_t blocks = CLIP_PART_SIZE / FLASH_SECTOR_SIZE;
+    (void)argc; (void)argv;
+    if (!need_fs()) return;
+    storage_lock(UINT32_MAX);
+    const store_status_t st = clip_store_used_blocks(&store, &used);
+    storage_unlock();
+    if (st != STORE_OK) { error("filesystem error"); return; }
+    console_line("%u of %u blocks used (%u%%), %u kB free", (unsigned)used, (unsigned)blocks, (unsigned)(used * 100u / blocks),
+                 (unsigned)((blocks - used) * 4u));
+    ok();
+}
+
+/* One file at a time, opened by the shell only. Returns bytes read or a littlefs error. */
+static lfs_ssize_t read_at(const char *path, uint32_t offset, void *buf, uint32_t len, uint32_t *size)
+{
+    static uint8_t cache[CLIP_CACHE_SIZE];
+    static lfs_file_t f;
+    static struct lfs_file_config cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.buffer = cache;
+    storage_lock(UINT32_MAX);
+    lfs_ssize_t n = lfs_file_opencfg(&store.lfs, &f, path, LFS_O_RDONLY, &cfg);
+    if (n == 0) {
+        *size = (uint32_t)lfs_file_size(&store.lfs, &f);
+        n = lfs_file_seek(&store.lfs, &f, (lfs_soff_t)offset, LFS_SEEK_SET);
+        if (n >= 0) n = lfs_file_read(&store.lfs, &f, buf, len);
+        (void)lfs_file_close(&store.lfs, &f);
+    }
+    storage_unlock();
+    return n;
+}
+
+static void cmd_info(int argc, char **argv)
+{
+    char path[PATH_SIZE], clip[32];
+    clip_header_t h;
+    uint32_t size = 0, id;
+    if (!need_fs()) return;
+    const char *arg = argc == 2 ? argv[1] : NULL;
+    if (argc == 3 && strlen(argv[1]) == 1 && parse_number(argv[2], 65535, &id)) {        /* info A 1 */
+        const char c = argv[1][0] >= 'a' ? (char)(argv[1][0] - 32) : argv[1][0];
+        snprintf(clip, sizeof clip, "/audio/%c/%03u.ima", c, (unsigned)id);
+        arg = clip;
+    }
+    if (!arg || !resolve(path, arg)) { error("usage: info FILE | info A 1"); return; }
+    const lfs_ssize_t n = read_at(path, 0, &h, sizeof h, &size);
+    if (n < 0) { error(lfs_error(n)); return; }
+    console_line("%s, %u bytes", path, (unsigned)size);
+    if (n != (lfs_ssize_t)sizeof h || h.magic != CLIP_MAGIC) {
+        console_line("not a voice clip");
+        ok();
+        return;
+    }
+    console_line("version %u, codec %s, %u frames = %u.%02u s", h.version,
+                 h.codec_id == CODEC_IMA_ADPCM ? "IMA ADPCM" : h.codec_id == CODEC_PCM16 ? "PCM" : "unknown",
+                 (unsigned)h.frame_count, (unsigned)(h.frame_count / 50u), (unsigned)(h.frame_count % 50u * 2u));
+    console_line("gap after %u ms, crc %08x", h.gap_after_ms, (unsigned)h.crc32);
+    ok();
+}
+
+static void cmd_hexdump(int argc, char **argv)
+{
+    char path[PATH_SIZE];
+    uint32_t offset = 0, len = 128, size = 0;
+    if (!need_fs()) return;
+    if (argc < 2 || argc > 4 || !resolve(path, argv[1]) || (argc > 2 && !parse_number(argv[2], INT32_MAX, &offset)) ||
+        (argc > 3 && !parse_number(argv[3], 4096, &len))) {
+        error("usage: hexdump FILE [offset] [length up to 4096]");
+        return;
+    }
+    while (len) {
+        uint8_t b[16];
+        char text[80];
+        const lfs_ssize_t n = read_at(path, offset, b, len < 16 ? len : 16, &size);
+        if (n < 0) { error(lfs_error(n)); return; }
+        if (n == 0) break;
+        int at = snprintf(text, sizeof text, "%08x ", (unsigned)offset);
+        for (int i = 0; i < 16; i++)
+            at += i < n ? snprintf(text + at, sizeof text - (size_t)at, " %02x", b[i])
+                        : snprintf(text + at, sizeof text - (size_t)at, "   ");
+        text[at++] = ' ';
+        text[at++] = ' ';
+        for (int i = 0; i < n; i++) text[at++] = b[i] >= 32 && b[i] < 127 ? (char)b[i] : '.';
+        text[at] = 0;
+        console_line("%s", text);
+        offset += (uint32_t)n;
+        len -= (uint32_t)n;
+    }
+    ok();
+}
+
+/* ---- system ---- */
+
+static void cmd_stats(int argc, char **argv)
+{
+    static TaskStatus_t t[12];
+    static const char *const states[] = { "running", "ready", "blocked", "suspended", "deleted" };
+    (void)argc; (void)argv;
+    const call_status_t s = call_status();
+    const uint32_t up = uptime_ms();
+    console_line("up %u.%u s, %u calls, %u messages played to the end", (unsigned)(up / 1000u), (unsigned)(up / 100u % 10u),
+                 (unsigned)s.made, (unsigned)s.played);
+    console_line("flash: %u reads (%u kB), %u programs, %u erases", (unsigned)flash_sim_stats.reads,
+                 (unsigned)(flash_sim_stats.read_bytes / 1000u), (unsigned)flash_sim_stats.programs,
+                 (unsigned)flash_sim_stats.erases);
+    console_line("FreeRTOS heap: %u of %u bytes free", (unsigned)xPortGetFreeHeapSize(), (unsigned)configTOTAL_HEAP_SIZE);
+    const UBaseType_t n = uxTaskGetSystemState(t, sizeof t / sizeof *t, NULL);
+    for (UBaseType_t i = 0; i < n; i++)
+        console_line("  %-10s priority %u  %s", t[i].pcTaskName, (unsigned)t[i].uxCurrentPriority,
+                     t[i].eCurrentState <= eDeleted ? states[t[i].eCurrentState] : "?");
+    ok();
+}
+
+static void cmd_help(int argc, char **argv);
+static void cmd_sim(int argc, char **argv) { sim_command(argc, argv); }
+
+static const struct { const char *name, *args, *help; void (*fn)(int, char **); } commands[] = {
+    { "call",    "A B C [number]", "call and play three clips, e.g. call 1 2 1", cmd_call },
+    { "hangup",  "",               "end the call", cmd_hangup },
+    { "status",  "",               "what the device is doing", cmd_status },
+    { "set",     "[name value]",   "repeats, lead-in, repeat-gap", cmd_set },
+    { "list",    "",               "all voice clips, with a CRC check", cmd_list },
+    { "rm",      "A 4",            "delete a clip", cmd_rm },
+    { "ls",      "[path]",         "list a folder", cmd_ls },
+    { "cd",      "[folder]",       "change folder", cmd_cd },
+    { "pwd",     "",               "current folder", cmd_pwd },
+    { "tree",    "[folder]",       "walk the filesystem", cmd_tree },
+    { "info",    "FILE | A 1",     "show a clip's header", cmd_info },
+    { "hexdump", "FILE [off] [n]", "show raw file contents", cmd_hexdump },
+    { "df",      "",               "space used", cmd_df },
+    { "stats",   "",               "tasks, flash and heap", cmd_stats },
+    { "sim",     "...",            "simulator-only tricks, see 'sim help'", cmd_sim },
+    { "help",    "",               "this text", cmd_help },
+};
+
+static void cmd_help(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    for (size_t i = 0; i < sizeof commands / sizeof *commands; i++)
+        console_line("  %-8s %-15s %s", commands[i].name, commands[i].args, commands[i].help);
+    ok();
+}
+
+void shell_task(void *arg)
+{
+    static char line[160];
+    (void)arg;
+    while (console_read(line, sizeof line)) {
+        char *argv[MAX_ARGS + 1], *save = NULL;
+        int argc = 0;
+        for (char *p = strtok_r(line, " \t", &save); p && argc <= MAX_ARGS; p = strtok_r(NULL, " \t", &save)) argv[argc++] = p;
+        if (argc == 0 || argv[0][0] == '#') continue;
+        if (argc > MAX_ARGS) { error("too many arguments"); continue; }
+        size_t i = 0;
+        while (i < sizeof commands / sizeof *commands && strcmp(argv[0], commands[i].name)) i++;
+        if (i < sizeof commands / sizeof *commands) commands[i].fn(argc, argv);
+        else error("unknown command, try 'help'");
+    }
+    device_exit(0);
+}
