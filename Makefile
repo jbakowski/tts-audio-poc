@@ -1,7 +1,10 @@
 # The project's own code is held to strict warnings; vendored littlefs is built with its defaults.
+# WERROR= turns them into plain warnings, in case a newer compiler finds something new.
+WERROR  ?= -Werror
+PYTHON  ?= python3
 LFS_DIR  = third_party/littlefs
 DEFS     = -DLFS_NO_MALLOC -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
-CFLAGS   = -std=c11 -O2 -g -Wall -Wextra -Wconversion -Werror -Isrc -Ihost -isystem $(LFS_DIR) $(DEFS)
+CFLAGS   = -std=c11 -O2 -g -Wall -Wextra -Wconversion $(WERROR) -Isrc -Ihost -isystem $(LFS_DIR) $(DEFS)
 SAN      = -fsanitize=address,undefined
 CORE     = $(wildcard src/*.c) host/flash_sim.c
 HEADERS  = $(wildcard src/*.h host/*.h $(LFS_DIR)/*.h)
@@ -37,7 +40,7 @@ test_core: tests/test_core.c $(CORE) $(HEADERS) liblfs_san.o
 	$(CC) $(CFLAGS) $(SAN) $(CORE) tests/test_core.c liblfs_san.o -o $@
 
 library.lfs: tools/pack.py $(wildcard clips/*)
-	python3 tools/pack.py clips library
+	$(PYTHON) tools/pack.py clips library
 
 samples:
 	tools/make_samples.sh clips
@@ -49,14 +52,14 @@ message.wav: gsm_poc library.lfs
 
 test: gsm_poc gsm_device test_core
 	./test_core
-	python3 tests/test_e2e.py
-	python3 tests/test_device.py
+	$(PYTHON) tests/test_e2e.py
+	$(PYTHON) tests/test_device.py
 
 # The device tests again with address and undefined-behaviour checks.
 test-san: gsm_device_san
-	GSM_DEVICE=gsm_device_san python3 tests/test_device.py
+	GSM_DEVICE=gsm_device_san $(PYTHON) tests/test_device.py
 
-.PHONY: all samples test test-san listen sim
+.PHONY: all samples test test-san listen sim clean
 
 # Telephone bandwidth only (300-3400 Hz at 8 kHz). Real calls also apply a speech codec such as AMR.
 listen: message.wav
@@ -65,3 +68,9 @@ listen: message.wav
 # The interactive simulator: device and phone side by side.
 sim: gsm_device library.lfs
 	@tools/sim.sh library.lfs
+
+# Removes everything that can be built again. Your clips and the call recordings in calls/ stay.
+clean:
+	rm -f gsm_poc gsm_device gsm_device_san test_core liblfs.o liblfs_san.o librtos.o
+	rm -f flash.img library.lfs message.wav message-narrowband.wav
+	rm -rf library tools/__pycache__

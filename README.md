@@ -10,9 +10,19 @@ Branches: `main` has the first POC with a packed clip library, `littlefs` the st
 
 Needs gcc, make, ffmpeg and Python 3 with numpy and littlefs-python. tmux is optional.
 
-    sudo apt install gcc make ffmpeg python3-venv tmux
-    python3 -m venv .venv && . .venv/bin/activate && pip install numpy littlefs-python
+    # Arch
+    sudo pacman -S --needed base-devel ffmpeg tmux python-pip python-numpy
+    pip install --user --break-system-packages littlefs-python
+
+    # Debian, Ubuntu
+    sudo apt install gcc make ffmpeg tmux python3-pip python3-numpy
+    pip install --user --break-system-packages littlefs-python
+
     make sim
+
+littlefs-python is not packaged by the distributions. `--break-system-packages` only lifts pip's guard against
+installing next to system packages; with `--user` it goes to `~/.local`, and it has no dependencies of its own. A
+virtual environment works too.
 
 `make sim` builds everything, makes a littlefs image from `clips/` and opens the device and the phone side by side.
 Without tmux, use two terminals: `tools/phone.py` and `./gsm_device --fs library.lfs`.
@@ -86,6 +96,8 @@ hook, which plays the part of the interrupts. `third_party/` has FreeRTOS V11.3.
 `tests/test_device.py` drives the device over its UART and compares what the phone heard with the expected audio, byte
 for byte. It covers random clip combinations with other commands running, hang-ups at many moments, a lost module, flash
 stalls, damaged clips, interrupted uploads, power cuts and reboots.
+
+`make clean` removes everything that can be built again. Your clips and the recordings in `calls/` stay.
 
 ## Offline tool
 

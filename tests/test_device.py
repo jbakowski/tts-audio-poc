@@ -13,6 +13,9 @@ tmp_dir = tempfile.TemporaryDirectory()
 T = Path(tmp_dir.name)
 
 
+started = []
+
+
 def check(ok, what, detail=""):
     if not ok:
         raise AssertionError(f"{what}\n{detail}")
@@ -30,6 +33,7 @@ class Phone:
         self.p = subprocess.Popen([sys.executable, str(ROOT / "tools/phone.py"), *self.ports, "--no-audio",
                                    "--calls", str(self.dir / "calls"), *map(str, args)],
                                   stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+        started.append(self.p)
         while not (self.dir / "pcm").is_symlink():
             check(self.p.poll() is None, "the phone did not start", (self.dir / "phone.log").read_text())
             time.sleep(0.02)
@@ -54,6 +58,7 @@ class Device:
         self.p = subprocess.Popen([str(DEVICE), "--fs", str(image), *(phone.ports if phone else ["--at", "/none"]),
                                    *map(str, args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT)
+        started.append(self.p)
         self.out, self.pos = "", 0
 
     def pump(self, timeout):
@@ -361,7 +366,7 @@ def test_damage_and_upload():
     check(ph.heard()[:len(want)] == want, "the new clip plays")
     d.cmd("rm B 4")
     d.cmd(f"sim save {T / 'saved.lfs'}")
-    subprocess.run(["littlefs-python", "extract", str(T / "saved.lfs"), str(T / "saved"), "--block-size", "4096",
+    subprocess.run([sys.executable, "-m", "littlefs", "extract", str(T / "saved.lfs"), str(T / "saved"), "--block-size", "4096",
                     "--name-max", "31"], check=True, stdout=subprocess.DEVNULL)
     (new / "audio/B/004.ima").unlink()
     files = lambda root: {f.relative_to(root): f.read_bytes() for f in root.rglob("*.ima")}
@@ -518,5 +523,7 @@ if __name__ == "__main__":
             except BaseException as e:
                 failed += 1
                 print(f"FAIL {k}: {type(e).__name__}: {e}", flush=True)
-    subprocess.run(["pkill", "-P", str(os.getpid())])
+    for p in started:                                       # left over from a failed test
+        if p.poll() is None:
+            p.kill()
     sys.exit(f"{failed} test(s) failed" if failed else print("all device tests passed"))

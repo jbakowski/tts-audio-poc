@@ -90,7 +90,7 @@ once2 = parts["A", 1] + sil(200) + parts["A", 2] + sil(200) + parts["C", 2]
 check(wav(T / "new.wav") == sil(1000) + once2 + sil(1500) + once2, "the new clip plays, the others are untouched")
 part = T / "partition.lfs"
 part.write_bytes(img.read_bytes()[1 << 20:16 << 20])
-r = run("littlefs-python", "extract", part, T / "out", "--block-size", 4096, "--name-max", 31)
+r = run(sys.executable, "-m", "littlefs", "extract", part, T / "out", "--block-size", 4096, "--name-max", 31)
 same = {f.relative_to(T / "lib2"): f.read_bytes() for f in (T / "lib2/audio").rglob("*.ima")}
 back = {f.relative_to(T / "out"): f.read_bytes() for f in (T / "out/audio").rglob("*.ima")}
 check(r.returncode == 0 and same == back, "littlefs-python reads back what the C library wrote")
