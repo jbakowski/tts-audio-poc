@@ -170,16 +170,6 @@ static void cmd_set(int argc, char **argv)
 
 /* ---- clips ---- */
 
-static bool parse_clip(const char *name, uint16_t *id)
-{
-    uint32_t v = 0;
-    const char *p = name;
-    for (; *p >= '0' && *p <= '9' && v < 100000u; p++) v = v * 10u + (uint32_t)(*p - '0');
-    if (p == name || v > 65535u || strcmp(p, ".ima")) return false;
-    *id = (uint16_t)v;
-    return true;
-}
-
 static void cmd_list(int argc, char **argv)
 {
     static clip_reader_t r;
@@ -194,7 +184,7 @@ static void cmd_list(int argc, char **argv)
         if (dir_open(&d, path)) continue;
         while (dir_next(&d, &info) > 0) {
             uint16_t id;
-            if (info.type != LFS_TYPE_REG || !parse_clip(info.name, &id)) continue;
+            if (info.type != LFS_TYPE_REG || !clip_parse_name(info.name, &id)) continue;
             clip_header_t h = { .frame_count = 0 };
             const store_status_t st = storage_check(&r, c, id, &h);
             const uint32_t ms = h.frame_count * 20u;
@@ -206,6 +196,25 @@ static void cmd_list(int argc, char **argv)
         dir_close(&d);
     }
     console_line("%u clips, %u damaged", count, bad);
+    ok();
+}
+
+static void cmd_verify(int argc, char **argv)
+{
+    set_report_t r;
+    const bool full = argc == 2 && !strcmp(argv[1], "full");
+    if (argc > 1 && !full) { error("usage: verify [full]"); return; }
+    if (!need_fs()) return;
+    const store_status_t st = storage_check_set(full, true, &r);
+    if (st != STORE_OK) {
+        error(st == STORE_NOT_FOUND ? "no manifest" : st == STORE_BAD ? "the manifest is damaged" : "filesystem error");
+        return;
+    }
+    if (set_complete(&r))
+        console_line("set %08x, %u clips, complete%s", (unsigned)r.set, r.clips, full ? ", all audio checked" : "");
+    else
+        console_line("set %08x, %u clips, INCOMPLETE: %u missing, %u other version, %u damaged, %u not in the set",
+                     (unsigned)r.set, r.clips, r.missing, r.other, r.damaged, r.extra);
     ok();
 }
 
@@ -355,6 +364,13 @@ static void cmd_info(int argc, char **argv)
     const lfs_ssize_t n = read_at(path, 0, &h, sizeof h, &size);
     if (n < 0) { error(lfs_error(n)); return; }
     console_line("%s, %u bytes", path, (unsigned)size);
+    if (n >= (lfs_ssize_t)sizeof(manifest_header_t) && h.magic == MANIFEST_MAGIC) {
+        manifest_header_t m;
+        memcpy(&m, &h, sizeof m);
+        console_line("manifest, version %u, set %08x, %u clips", m.version, (unsigned)m.crc32, m.count);
+        ok();
+        return;
+    }
     if (n != (lfs_ssize_t)sizeof h || h.magic != CLIP_MAGIC) {
         console_line("not a voice clip");
         ok();
@@ -431,6 +447,7 @@ static const struct { const char *name, *args, *help; void (*fn)(int, char **); 
     { "status",  "",               "what the device is doing", cmd_status },
     { "set",     "[name value]",   "repeats, lead-in, repeat-gap", cmd_set },
     { "list",    "",               "all voice clips, with a CRC check", cmd_list },
+    { "verify",  "[full]",         "compare the clips with the manifest; full reads all audio", cmd_verify },
     { "rm",      "zone 4",            "delete a clip", cmd_rm },
     { "ls",      "[path]",         "list a folder", cmd_ls },
     { "cd",      "[folder]",       "change folder", cmd_cd },
@@ -486,7 +503,7 @@ static void offer_clips(completion_t *c, int category)
     if (dir_open(&d, path)) return;
     while (dir_next(&d, &info) > 0) {
         uint16_t id;
-        if (info.type != LFS_TYPE_REG || !parse_clip(info.name, &id)) continue;
+        if (info.type != LFS_TYPE_REG || !clip_parse_name(info.name, &id)) continue;
         if (c->list) {
             storage_lock(UINT32_MAX);
             const bool ok_ = clip_open(&store, &r, (uint8_t)category, id) == STORE_OK;
@@ -549,6 +566,8 @@ void shell_complete(const char *line, completion_t *c)
         if (argc == 1) offer_words(c, clip_category_names, CLIP_CATEGORIES);
         if (argc == 1 && *cmd == 'i') offer_paths(c, false);
         if (argc == 2) offer_clips(c, shell_category(argv[1]));
+    } else if (!strcmp(cmd, "verify")) {
+        if (argc == 1) offer(c, "full", "full", "", ' ');
     } else if (!strcmp(cmd, "set")) {
         if (argc == 1) offer_words(c, settings, sizeof settings / sizeof *settings);
     } else if (!strcmp(cmd, "sim")) {

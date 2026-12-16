@@ -194,6 +194,9 @@ static void call_task(void *arg)
             if (!store.mounted) console_line("+CALL: no clips available, using the fallback tone");
             else if (e.missing) console_line("+CALL: %u clip(s) missing or damaged, %s", (unsigned)e.missing,
                                              e.missing == PLAYER_CLIPS ? "using the fallback tone" : "skipped");
+            for (uint8_t i = 0; i < PLAYER_CLIPS; i++)
+                if (e.outdated & (1u << i)) console_line("+CALL: %s %u is not the version in the manifest, playing it anyway",
+                                                         clip_category_names[i], call.ids[i]);
             maybe_start();
             break;
         case EV_ANSWERED:

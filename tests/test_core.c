@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "clip_set.h"
 #include "crc32.h"
 #include "flash_sim.h"
 #include "player.h"
@@ -426,6 +427,203 @@ static void test_full_partition(void)
     printf("  nearly full: 200 replacements in a row, then a power cut at each of %ld operations\n", cuts);
 }
 
+/* ---- the manifest ---- */
+
+static manifest_reader_t mf;
+static clip_reader_t reader;
+
+static manifest_entry_t entry_for(uint8_t category, uint16_t id, const clip_t *c)
+{
+    return (manifest_entry_t){ category, 0, id, c->len + (uint32_t)sizeof(clip_header_t), c->hdr.crc32 };
+}
+
+static store_status_t put_manifest(const manifest_entry_t *e, uint16_t count)
+{
+    manifest_header_t h = { MANIFEST_MAGIC, MANIFEST_VERSION, 0, count, 0 };
+    h.crc32 = crc32_update(crc32_update(0, &h, offsetof(manifest_header_t, crc32)), e, count * sizeof *e);
+    store_status_t st = manifest_put_begin(&store, &h);
+    if (st == STORE_OK && count) st = clip_put_write(&store, e, count * (uint32_t)sizeof *e);
+    return st == STORE_OK ? clip_put_commit(&store) : st;
+}
+
+static uint32_t stored_set(void)
+{
+    const uint32_t id = manifest_open(&store, &mf) == STORE_OK ? mf.hdr.crc32 : 0;
+    manifest_close(&store, &mf);
+    return id;
+}
+
+/* Differences between the stored clips and the stored manifest, from headers only. */
+static uint32_t differences(void)
+{
+    static clip_walk_t w;
+    manifest_entry_t e;
+    uint32_t n = 0;
+    uint16_t id;
+    CHECK(manifest_open(&store, &mf) == STORE_OK);
+    for (uint16_t i = 0; i < mf.hdr.count; i++) {
+        CHECK(manifest_entry(&store, &mf, i, &e) == STORE_OK);
+        n += clip_state(&store, &reader, &e) != CLIP_CURRENT;
+    }
+    memset(&w, 0, sizeof w);
+    while (clip_walk(&store, &w, &id) == STORE_OK) n += manifest_find(&store, &mf, w.category, id, &e) == STORE_NOT_FOUND;
+    manifest_close(&store, &mf);
+    return n;
+}
+
+static void test_manifest(void)
+{
+    manifest_entry_t e[6];
+    fresh_store();
+    CHECK(manifest_open(&store, &mf) == STORE_NOT_FOUND);
+    for (uint16_t i = 0; i < 6; i++) {
+        const clip_t *c = make_clip(200u + i, 20, CODEC_IMA_ADPCM);
+        e[i] = entry_for((uint8_t)(i / 2), (uint16_t)(i % 2 * 300 + 1), c);
+        CHECK(put(e[i].category, e[i].id, c) == STORE_OK);
+    }
+    CHECK(put_manifest(e, 6) == STORE_OK && differences() == 0);
+    const uint32_t good = stored_set();
+    CHECK(good != 0);
+
+    /* Whatever is wrong with a new manifest, the old one stays. */
+    manifest_entry_t t = e[1];
+    e[1] = e[2]; e[2] = t;
+    CHECK(put_manifest(e, 6) == STORE_BAD && stored_set() == good);         /* out of order */
+    e[2] = e[1];
+    CHECK(put_manifest(e, 6) == STORE_BAD && stored_set() == good);         /* listed twice */
+    e[1] = t; e[2] = entry_for(1, 1, make_clip(202, 20, CODEC_IMA_ADPCM));
+    e[5].category = 3;
+    CHECK(put_manifest(e, 6) == STORE_BAD && stored_set() == good);
+    e[5].category = 2;
+    e[4].size = e[5].size = 5u << 20;                                       /* 5 + 5 MB fit, but not while replacing one */
+    CHECK(put_manifest(e, 6) == STORE_FULL && stored_set() == good);
+    manifest_header_t h = { MANIFEST_MAGIC, MANIFEST_VERSION, 0, 1, 0x12345678 };
+    CHECK(manifest_put_begin(&store, &h) == STORE_OK && clip_put_write(&store, e, sizeof *e) == STORE_OK);
+    CHECK(clip_put_commit(&store) == STORE_BAD && stored_set() == good);    /* damaged on the way */
+    h.version++;
+    CHECK(manifest_put_begin(&store, &h) == STORE_BAD);
+
+    /* An open manifest cannot be replaced, but clips can. */
+    CHECK(manifest_open(&store, &mf) == STORE_OK);
+    CHECK(put_manifest(e, 3) == STORE_IN_USE);
+    manifest_close(&store, &mf);
+    CHECK(clip_put_commit(&store) == STORE_OK && stored_set() != good);     /* it waited */
+
+    /* Every kind of difference. */
+    const clip_t *c = make_clip(200, 20, CODEC_IMA_ADPCM);
+    e[4] = entry_for(2, 1, make_clip(204, 20, CODEC_IMA_ADPCM)); e[5] = entry_for(2, 301, make_clip(205, 20, CODEC_IMA_ADPCM));
+    CHECK(put_manifest(e, 6) == STORE_OK && stored_set() == good && differences() == 0);
+    CHECK(put(0, 1, make_clip(1, 20, CODEC_IMA_ADPCM)) == STORE_OK && clip_state(&store, &reader, &e[0]) == CLIP_OTHER_VERSION);
+    CHECK(clip_remove(&store, 0, 1) == STORE_OK && clip_state(&store, &reader, &e[0]) == CLIP_MISSING);
+    c = make_clip(200, 20, CODEC_IMA_ADPCM);
+    CHECK(put(1, 7, c) == STORE_OK && differences() == 2);                  /* one missing, one extra */
+    CHECK(put(0, 1, c) == STORE_OK && clip_remove(&store, 1, 7) == STORE_OK && differences() == 0);
+    CHECK(put_manifest(NULL, 0) == STORE_OK && differences() == 6);         /* an empty set is valid */
+}
+
+/* An update from one set of clips to another: one changed, one new, one removed, two unchanged. */
+enum { SET = 4 };
+static const struct { uint8_t category; uint16_t id; uint32_t seed; } set_a[SET] = { { 0, 1, 300 }, { 1, 1, 301 }, { 2, 1, 302 }, { 2, 2, 303 } },
+                                                                      set_b[SET] = { { 0, 1, 300 }, { 1, 1, 310 }, { 2, 1, 302 }, { 2, 3, 311 } };
+
+static store_status_t update_to(const void *set, int *sent)
+{
+    static clip_walk_t w;
+    const struct { uint8_t category; uint16_t id; uint32_t seed; } *want = set;
+    manifest_entry_t e[SET], found;
+    uint16_t id;
+    *sent = 0;
+    for (int i = 0; i < SET; i++) e[i] = entry_for(want[i].category, want[i].id, make_clip(want[i].seed, 40, CODEC_IMA_ADPCM));
+    store_status_t st = put_manifest(e, SET);
+    if (st == STORE_OK) st = manifest_open(&store, &mf);
+    memset(&w, 0, sizeof w);
+    while (st == STORE_OK && (st = clip_walk(&store, &w, &id)) == STORE_OK)
+        if (manifest_find(&store, &mf, w.category, id, &found) == STORE_NOT_FOUND) st = clip_remove(&store, w.category, id);
+    clip_walk_end(&store, &w);
+    if (st == STORE_NOT_FOUND) st = STORE_OK;
+    for (int i = 0; i < SET && st == STORE_OK; i++)
+        if (clip_state(&store, &reader, &e[i]) != CLIP_CURRENT) {
+            st = put(e[i].category, e[i].id, make_clip(want[i].seed, 40, CODEC_IMA_ADPCM));
+            *sent += 1;
+        }
+    manifest_close(&store, &mf);
+    return st;
+}
+
+static void test_update_power_cuts(void)
+{
+    int sent;
+    long n = 0, unfinished = 0;
+    fresh_store();
+    CHECK(update_to(set_a, &sent) == STORE_OK && sent == SET && differences() == 0);
+    const uint32_t old = stored_set();
+    uint8_t *before = malloc(CLIP_PART_SIZE);
+    if (!before) abort();
+    memcpy(before, flash_sim_mem + CLIP_PART_ADDR, CLIP_PART_SIZE);
+    for (;; n++) {
+        memcpy(flash_sim_mem + CLIP_PART_ADDR, before, CLIP_PART_SIZE);
+        memset(&mf, 0, sizeof mf);
+        CHECK(clip_store_mount(&store) == STORE_OK);
+        flash_sim_cut_power_after(n);
+        const store_status_t st = update_to(set_b, &sent);
+        const bool cut = flash_sim_is_dead();
+        flash_sim_power_on();
+        if (!cut) { CHECK(st == STORE_OK && sent == 2 && differences() == 0); break; }
+        memset(&mf, 0, sizeof mf);
+        memset(&reader, 0, sizeof reader);
+        CHECK(clip_store_mount(&store) == STORE_OK);
+        /* Either nothing has happened, or the device knows how much is left to do. */
+        const uint32_t set = stored_set(), left = differences();
+        CHECK(set != 0 && (set == old ? left == 0 : left <= 3));
+        unfinished += left > 0;
+        CHECK(stored_crc(0, 1) && stored_crc(1, 1) && stored_crc(2, 1));    /* every clip that stays is intact */
+        CHECK(update_to(set_b, &sent) == STORE_OK && sent <= 2 && differences() == 0 && stored_crc(2, 3) && !stored_crc(2, 2));
+    }
+    free(before);
+    printf("  power cut at each of %ld flash operations of an update: resumed every time, %ld times noticed as unfinished\n", n, unfinished);
+    CHECK(unfinished > 20);
+}
+
+static void manifest_cost(uint16_t each)
+{
+    static manifest_entry_t e[270];
+    uint8_t buf[512];
+    const uint16_t total = (uint16_t)(3 * each);
+    fresh_store();
+    for (uint16_t i = 0; i < total; i++) {
+        const uint8_t c = (uint8_t)(i / each);
+        const clip_t *clip = make_clip(20000u + i, c < 2 ? 100 : 750, CODEC_IMA_ADPCM);
+        e[i] = entry_for(c, (uint16_t)(i % each + 1), clip);
+        CHECK(put(c, e[i].id, clip) == STORE_OK);
+    }
+    CHECK(put_manifest(e, total) == STORE_OK);
+    CHECK(clip_store_mount(&store) == STORE_OK);
+    memset(&flash_sim_stats, 0, sizeof flash_sim_stats);
+    CHECK(stored_set() != 0);
+    const double id_ms = read_ms();
+    memset(&flash_sim_stats, 0, sizeof flash_sim_stats);
+    CHECK(manifest_open(&store, &mf) == STORE_OK);
+    for (uint8_t c = 0; c < 3; c++) CHECK(manifest_find(&store, &mf, c, each, e) == STORE_OK);
+    manifest_close(&store, &mf);
+    const double call_ms = read_ms();
+    memset(&flash_sim_stats, 0, sizeof flash_sim_stats);
+    CHECK(differences() == 0);
+    const double quick_ms = read_ms();
+    memset(&flash_sim_stats, 0, sizeof flash_sim_stats);
+    CHECK(manifest_open(&store, &mf) == STORE_OK);
+    for (uint16_t i = 0; i < total; i++) {
+        CHECK(manifest_entry(&store, &mf, i, e) == STORE_OK && clip_open(&store, &reader, e->category, e->id) == STORE_OK);
+        for (uint32_t left = reader.audio_bytes; left; left -= left < sizeof buf ? left : (uint32_t)sizeof buf)
+            CHECK(clip_read(&store, &reader, buf, left < sizeof buf ? left : (uint32_t)sizeof buf) == STORE_OK);
+        clip_close(&store, &reader);
+    }
+    manifest_close(&store, &mf);
+    printf("  %u clips, flash time: which set %.1f ms, is a call's clips current %.1f ms, quick check %.0f ms, all audio %.0f ms\n",
+           total, id_ms, call_ms, quick_ms, read_ms());
+}
+
+static void test_manifest_cost(void) { manifest_cost(50); manifest_cost(90); }
+
 int main(void)
 {
     static const struct { const char *name; void (*fn)(void); } tests[] = {
@@ -435,13 +633,16 @@ int main(void)
         { "no writes during playback; upload resumes", test_writes_during_playback },
         { "read failure never plays garbage", test_read_failure }, { "power cuts", test_power_cuts },
         { "random changes and power cuts", test_random_cuts }, { "flash stalls", test_flash_stalls },
-        { "full partition", test_full_partition } };
+        { "full partition", test_full_partition },
+        { "manifest: validation and differences", test_manifest },
+        { "manifest: power cuts during an update", test_update_power_cuts }, { "manifest: cost", test_manifest_cost } };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         tests[i].fn();
         printf("ok %s\n", tests[i].name);
     }
     printf("%d checks passed\n", checks);
-    printf("RAM on this 64-bit PC: player %zu bytes, clip store %zu bytes\n", sizeof(player_t), sizeof(clip_store_t));
+    printf("RAM on this 64-bit PC: player %zu bytes, clip store %zu bytes, manifest reader %zu bytes\n",
+           sizeof(player_t), sizeof(clip_store_t), sizeof(manifest_reader_t));
     free(flash_sim_mem);
     return 0;
 }

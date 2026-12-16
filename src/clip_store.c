@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "audio_codec.h"
+#include "clip_set.h"
 #include "crc32.h"
 #include "flash_if.h"
 
@@ -105,6 +106,16 @@ bool clip_path(char out[CLIP_PATH_SIZE], uint8_t category, uint16_t id)
     return true;
 }
 
+bool clip_parse_name(const char *name, uint16_t *id)
+{
+    uint32_t v = 0;
+    const char *p = name;
+    for (; *p >= '0' && *p <= '9' && v < 100000u; p++) v = v * 10u + (uint32_t)(*p - '0');
+    if (p == name || v > 65535u || strcmp(p, ".ima")) return false;
+    *id = (uint16_t)v;
+    return true;
+}
+
 static bool header_ok(const clip_header_t *h)
 {
     const audio_codec_t *c = audio_codec_get(h->codec_id);
@@ -175,12 +186,11 @@ void clip_close(clip_store_t *s, clip_reader_t *r)
     s->open_readers--;
 }
 
-store_status_t clip_put_begin(clip_store_t *s, uint8_t category, uint16_t id, const clip_header_t *h)
+/* Starts a new file under a temporary name. header ends with the CRC of the whole file. */
+static store_status_t put_begin(clip_store_t *s, const void *header, uint32_t header_size, uint32_t crc, uint32_t to_come)
 {
-    char path[CLIP_PATH_SIZE];
     if (!s->mounted) return STORE_NO_FS;
     if (s->open_readers || s->putting) return STORE_IN_USE;
-    if (!clip_path(path, category, id) || !header_ok(h)) return STORE_BAD;
 
     /* A leftover from an interrupted write is truncated here. */
     memset(&s->put_cfg, 0, sizeof s->put_cfg);
@@ -189,14 +199,28 @@ store_status_t clip_put_begin(clip_store_t *s, uint8_t category, uint16_t id, co
                                &s->put_cfg);
     if (err) return from_lfs(err);
     s->putting = true;
-    s->put_hdr = *h;
-    s->put_category = category;
-    s->put_id = id;
-    s->put_left = audio_size(h);
-    s->put_crc = crc32_update(0, h, offsetof(clip_header_t, crc32));
-    lfs_ssize_t n = lfs_file_write(&s->lfs, &s->put_file, h, HDR_SIZE);
+    s->put_left = to_come;
+    s->put_want = crc;
+    s->put_crc = crc32_update(0, header, header_size - (uint32_t)sizeof crc);
+    lfs_ssize_t n = lfs_file_write(&s->lfs, &s->put_file, header, header_size);
     if (n < 0) { clip_put_abort(s); return from_lfs((int)n); }
     return STORE_OK;
+}
+
+store_status_t clip_put_begin(clip_store_t *s, uint8_t category, uint16_t id, const clip_header_t *h)
+{
+    if (category >= CLIP_CATEGORIES || !header_ok(h)) return s->mounted ? STORE_BAD : STORE_NO_FS;
+    const store_status_t st = put_begin(s, h, HDR_SIZE, h->crc32, audio_size(h));
+    if (st == STORE_OK) { s->put_folder = clip_category_names[category]; s->put_id = id; }
+    return st;
+}
+
+store_status_t manifest_put_begin(clip_store_t *s, const manifest_header_t *h)
+{
+    if (h->magic != MANIFEST_MAGIC || h->version != MANIFEST_VERSION) return STORE_BAD;
+    const store_status_t st = put_begin(s, h, (uint32_t)sizeof *h, h->crc32, h->count * (uint32_t)sizeof(manifest_entry_t));
+    if (st == STORE_OK) s->put_folder = NULL;
+    return st;
 }
 
 store_status_t clip_put_write(clip_store_t *s, const void *data, uint32_t len)
@@ -211,26 +235,39 @@ store_status_t clip_put_write(clip_store_t *s, const void *data, uint32_t len)
     return STORE_OK;
 }
 
+/* Reads the new manifest back, so a wrong one never replaces a good one. */
+static store_status_t check_new_manifest(clip_store_t *s)
+{
+    manifest_header_t h;
+    const int err = lfs_file_opencfg(&s->lfs, &s->put_file, TMP_PATH, LFS_O_RDONLY, &s->put_cfg);
+    if (err) return STORE_ERROR;
+    const store_status_t st = manifest_validate(s, &s->put_file, &h);
+    (void)lfs_file_close(&s->lfs, &s->put_file);
+    return st;
+}
+
 store_status_t clip_put_commit(clip_store_t *s)
 {
-    char path[CLIP_PATH_SIZE], dir[CLIP_PATH_SIZE];
+    char path[CLIP_PATH_SIZE];
     if (!s->putting) return STORE_ERROR;
-    if (s->open_readers) return STORE_IN_USE;
-    if (s->put_left || s->put_crc != s->put_hdr.crc32) { clip_put_abort(s); return STORE_BAD; }
+    if (s->open_readers || (!s->put_folder && s->open_manifests)) return STORE_IN_USE;
+    if (s->put_left || s->put_crc != s->put_want) { clip_put_abort(s); return STORE_BAD; }
 
     int err = lfs_file_close(&s->lfs, &s->put_file);
     s->putting = false;
-    for (size_t i = 0; err == 0 && i < 2; i++) {
-        snprintf(dir, sizeof dir, i ? "audio/%s" : "audio", clip_category_names[s->put_category]);
-        err = lfs_mkdir(&s->lfs, dir);
-        if (err == LFS_ERR_EXIST) err = 0;
+    store_status_t st = from_lfs(err);
+    if (st == STORE_OK && !s->put_folder) st = check_new_manifest(s);
+    for (size_t i = 0; st == STORE_OK && i < (s->put_folder ? 2u : 1u); i++) {
+        snprintf(path, sizeof path, i ? "audio/%s" : "audio", s->put_folder);
+        err = lfs_mkdir(&s->lfs, path);
+        if (err != LFS_ERR_EXIST) st = from_lfs(err);
     }
-    if (err == 0) {
-        (void)clip_path(path, s->put_category, s->put_id);
-        err = lfs_rename(&s->lfs, TMP_PATH, path);   /* atomic, also over an existing clip */
+    if (st == STORE_OK) {
+        if (s->put_folder) snprintf(path, sizeof path, "audio/%s/%03u.ima", s->put_folder, s->put_id);
+        st = from_lfs(lfs_rename(&s->lfs, TMP_PATH, s->put_folder ? path : MANIFEST_PATH));   /* atomic */
     }
-    if (err) (void)lfs_remove(&s->lfs, TMP_PATH);
-    return from_lfs(err);
+    if (st != STORE_OK) (void)lfs_remove(&s->lfs, TMP_PATH);
+    return st;
 }
 
 void clip_put_abort(clip_store_t *s)

@@ -61,7 +61,7 @@ Run `make tts` again after changing a text: only new and changed texts are gener
 the generated clip with the same number and are never overwritten. Areas and zones can be 4 seconds long, alarms 20.
 
 **In a running simulator:** run `make tts` (or `make library.lfs` for your own recordings) in another terminal, then type
-`sim sync`. Only changed clips are uploaded. As soon as `clips/` has one clip, the placeholders are no longer used.
+`sim sync`. Only changed clips are uploaded, also while the device is in use (see "Updates" below). As soon as `clips/` has one clip, the placeholders are no longer used.
 
 ## UART commands
 
@@ -70,6 +70,7 @@ the generated clip with the same number and are never overwritten. Areas and zon
 | `call AREA ZONE ALARM [number]`, `hangup`, `status` | Calls |
 | `set repeats N`, `set lead-in MS`, `set repeat-gap MS` | How messages are played |
 | `list`, `rm area 4` | Voice clips; `list` checks every CRC |
+| `verify`, `verify full` | Compares the clips with the manifest; `full` also reads all audio |
 | `ls`, `cd`, `pwd`, `tree`, `df` | Walk the filesystem |
 | `info area 1`, `info FILE`, `hexdump FILE [offset] [length]` | Look inside files |
 | `stats` | Tasks, flash operations, heap |
@@ -80,7 +81,7 @@ the generated clip with the same number and are never overwritten. Areas and zon
 | `sim flash-busy 500` | Flash cannot be read for 500 ms, as during an erase |
 | `sim timing typical\|worst\|off` | Flash speed, from the MX25L51273G datasheet |
 | `sim corrupt zone 2` | Flips one bit in a clip |
-| `sim sync [FOLDER]` | Uploads new or changed clips in the background, from `library` |
+| `sim sync [FOLDER]` | Updates the device to the clips in a folder, in the background; `library` by default |
 | `sim power-cut [N]` | Cuts the power now, or during flash write N from now |
 | `sim reboot` | Restarts the program; only the flash keeps its contents |
 | `sim save FILE` | Saves the partition; open it with `littlefs-python extract` |
@@ -97,6 +98,34 @@ own scripts.
 **Run a script:** `printf 'sim wait\ncall 1 2 1\nsim wait\n' | ./gsm_device --fs library.lfs`, with
 `tools/phone.py --auto-answer 1` running.
 
+## Updates
+
+`tools/pack.py` writes `audio/manifest.bin`, a list of every clip with its size and CRC. An update goes like this:
+
+1. The app sends the manifest. The device refuses it, and changes nothing, if it is damaged or the set does not fit.
+2. The device removes clips that are not in the manifest.
+3. It compares the rest by the CRC in each header, and the app sends only what is missing or different.
+4. It reads all audio once, and the app sends any damaged clip again.
+
+The manifest's own CRC is the number of the set, for example `3facea0f`. If the app and the device have the same number and
+the device reports the set as complete, they hold the same clips.
+
+- **Nothing needs a restart.** A clip is replaced in one step. During a call the update waits, and the next call uses the
+  new clips.
+- **After a power cut** the device reports at start-up how many clips are still to come. `sim sync` again finishes the job.
+- **A call during an unfinished update** still plays, and says which clips are not the version in the manifest.
+- A CRC finds accidental damage. It does not prove who made the files; that would need a signature.
+
+| Check, flash time at 20 MHz SPI | 150 clips | 270 clips |
+|---|---|---|
+| Which set is this (reads the manifest) | 4 ms | 4 ms |
+| Are the three clips of a call up to date | 5 ms | 5 ms |
+| `verify`: every header | 1.3 s | 2.3 s |
+| `verify full`: all audio | 4.0 s | 7.1 s |
+
+`verify` is slow for what it reads because littlefs searches the folder for every file it opens. So the check at start-up
+runs in the background.
+
 ## How it is built
 
 | Task | Priority | Job |
@@ -105,7 +134,7 @@ own scripts.
 | decoder | 4 | littlefs to ADPCM to PCM ring |
 | call, modem | 3 | Call state machine; AT port |
 | shell | 2 | UART commands |
-| upload | 1 | Background clip upload |
+| upload | 1 | Check at start-up, background updates |
 
 `src/` holds the player, decoder and clip store, `device/` the tasks. Received bytes arrive through the FreeRTOS tick
 hook, which plays the part of the interrupts. `third_party/` has FreeRTOS V11.3.3 and littlefs v2.11.3, unmodified.
@@ -138,10 +167,10 @@ bandwidth. Both use `gsm_poc`, which works on a flash image file.
 ### Filesystem images
 
     ./gsm_poc image flash.img library.lfs    # program a whole image, as in production
-    ./gsm_poc sync  flash.img library        # send only new or changed clips, compared by CRC
+    ./gsm_poc sync  flash.img library        # update to the clips in a folder, sending only what differs
     ./gsm_poc list  flash.img                # clips on the device and space used
 
-`tools/pack.py` writes `library/audio/area/001.ima` and so on, and `library.lfs`, an image of that folder built with
+`tools/pack.py` writes `library/audio/area/001.ima` and so on, the manifest, and `library.lfs`, an image of that folder built with
 `littlefs-python`. The image contains only the used blocks. littlefs erases the rest of the partition as it needs it.
 
 | Setting | Value |
@@ -170,5 +199,6 @@ These must match between `src/clip_store.h` and `tools/pack.py`. Both check the 
 - **Let the decoder wait for the clip store's mutex instead of polling it.** With polling, another task that took the
   mutex again and again starved the decoder and caused dropouts. Decode first, then wait briefly. Long reads such as a CRC
   check should release the mutex after every chunk.
-- No heap is used (`LFS_NO_MALLOC`). Allocate `player_t` (11.9 kB) and `clip_store_t` (1.7 kB) statically. Those are
+- No heap is used (`LFS_NO_MALLOC`). Allocate `player_t` (12.0 kB), `clip_store_t` (1.7 kB) and a `manifest_reader_t`
+  (0.4 kB) for each task that reads the manifest statically. Those are
   64-bit PC sizes; they will be slightly smaller on the STM32.

@@ -11,7 +11,7 @@
 #include "flash_sim.h"
 
 clip_store_t store;
-static SemaphoreHandle_t mutex;
+static SemaphoreHandle_t mutex, check_mutex;
 
 bool storage_lock(uint32_t timeout_ms)
 {
@@ -46,9 +46,77 @@ void storage_init(const char *image_path)
         close(img);
     }
     mutex = xSemaphoreCreateMutex();
-    if (!mutex) die("out of FreeRTOS heap");
+    check_mutex = xSemaphoreCreateMutex();
+    if (!mutex || !check_mutex) die("out of FreeRTOS heap");
     (void)clip_store_mount(&store);
 }
+
+clip_state_t storage_clip_state(clip_reader_t *r, const manifest_entry_t *e, bool full)
+{
+    clip_header_t h;
+    storage_lock(UINT32_MAX);
+    const clip_state_t state = clip_state(&store, r, e);
+    storage_unlock();
+    if (state != CLIP_CURRENT || !full) return state;
+    return storage_check(r, e->category, e->id, &h) == STORE_OK ? CLIP_CURRENT : CLIP_DAMAGED;
+}
+
+static void show_clip(uint8_t category, uint16_t id, const char *what)
+{
+    console_line("%-5s %3u  %s", clip_category_names[category], id, what);
+}
+
+static store_status_t check_set(bool full, bool show, set_report_t *out)
+{
+    static manifest_reader_t m;
+    static clip_reader_t r;
+    static clip_walk_t walk;
+    manifest_entry_t e;
+    uint16_t id;
+
+    memset(out, 0, sizeof *out);
+    storage_lock(UINT32_MAX);
+    store_status_t st = manifest_open(&store, &m);
+    storage_unlock();
+    if (st != STORE_OK) return st;
+    out->set = m.hdr.crc32;
+    out->clips = m.hdr.count;
+    for (uint16_t i = 0; i < m.hdr.count && st == STORE_OK; i++) {
+        storage_lock(UINT32_MAX);
+        st = manifest_entry(&store, &m, i, &e);
+        storage_unlock();
+        if (st != STORE_OK) break;
+        const clip_state_t state = storage_clip_state(&r, &e, full);
+        if (state == CLIP_CURRENT) continue;
+        *(state == CLIP_MISSING ? &out->missing : state == CLIP_DAMAGED ? &out->damaged : &out->other) += 1;
+        if (show) show_clip(e.category, e.id, clip_state_names[state]);
+    }
+    memset(&walk, 0, sizeof walk);
+    while (st == STORE_OK) {
+        storage_lock(UINT32_MAX);
+        st = clip_walk(&store, &walk, &id);
+        const bool extra = st == STORE_OK && manifest_find(&store, &m, walk.category, id, &e) == STORE_NOT_FOUND;
+        storage_unlock();
+        if (!extra) continue;
+        out->extra++;
+        if (show) show_clip(walk.category, id, "not in the set");
+    }
+    storage_lock(UINT32_MAX);
+    clip_walk_end(&store, &walk);
+    manifest_close(&store, &m);
+    storage_unlock();
+    return st == STORE_NOT_FOUND ? STORE_OK : st;            /* the walk ended normally */
+}
+
+store_status_t storage_check_set(bool full, bool show, set_report_t *out)
+{
+    xSemaphoreTake(check_mutex, portMAX_DELAY);
+    const store_status_t st = check_set(full, show, out);
+    xSemaphoreGive(check_mutex);
+    return st;
+}
+
+bool set_complete(const set_report_t *r) { return !(r->missing | r->other | r->damaged | r->extra); }
 
 void storage_boot_report(void)
 {
@@ -62,6 +130,18 @@ void storage_boot_report(void)
     (void)clip_store_used_blocks(&store, &used);             /* no tasks yet, so no lock */
     console_line("[boot] littlefs mounted, %u of %u blocks used", (unsigned)used,
                  (unsigned)(CLIP_PART_SIZE / FLASH_SECTOR_SIZE));
+}
+
+/* Opening every clip takes a while, so this runs in the background after the start. */
+void storage_set_report(void)
+{
+    set_report_t r;
+    if (!store.mounted) return;
+    const store_status_t st = storage_check_set(false, false, &r);
+    if (st != STORE_OK) console_line("[boot] %s", st == STORE_NOT_FOUND ? "no manifest" : "the manifest is damaged");
+    else if (set_complete(&r)) console_line("[boot] set %08x, %u clips, complete", (unsigned)r.set, r.clips);
+    else console_line("[boot] set %08x INCOMPLETE: %u of %u clips to go, %u to remove", (unsigned)r.set,
+                      r.missing + r.other + r.damaged, r.clips, r.extra);
 }
 
 store_status_t storage_check(clip_reader_t *r, uint8_t category, uint16_t id, clip_header_t *h)

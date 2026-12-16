@@ -137,12 +137,12 @@ def heard_exactly(phone, ids, **kw):
 
 def test_filesystem():
     d = Device(None, IMAGE)
-    files = {f"{f.parent.name}/{f.name}": f.stat().st_size for f in (LIB / "audio").glob("*/*.ima")}
+    files = {f"{f.parent.name}/{f.name}": f.stat().st_size for f in (LIB / "audio").rglob("*.*")}
     tree = d.cmd("tree")
     for name, size in files.items():
         check(re.search(rf"{name.split('/')[1]} +{size}\n", tree), f"{name} missing from tree", tree)
     check(f"4 folders, {len(files)} files" in tree, "tree totals", tree)
-    check(len(re.findall(r" bytes  ok  +\S", d.cmd("list"))) == len(files), "list")
+    check(len(re.findall(r" bytes  ok  +\S", d.cmd("list"))) == len(PCM), "list")
     d.cmd("cd audio/../audio/./alarm")
     check("/audio/alarm\n" in d.cmd("pwd"), "cd and pwd")
     check(d.cmd("ls").split() == [w for f in sorted((LIB / "audio/alarm").iterdir()) for w in (str(f.stat().st_size), f.name)], "ls")
@@ -339,6 +339,7 @@ def changed_library(name):
         (out / "audio" / f.parent.name / f.name).write_bytes(f.read_bytes())
     for target, source in (("zone/003", "area/002"), ("zone/004", "alarm/002")):
         (out / f"audio/{target}.ima").write_bytes((LIB / f"audio/{source}.ima").read_bytes())
+    pack.write_manifest(out)
     return out
 
 
@@ -361,7 +362,7 @@ def test_damage_and_upload():
     d.cmd("rm area 3", "ERROR: clips are in use")
     d.wait(r"^\+CALL: ended, finished")
     heard_exactly(ph, (1, 1, 2))
-    d.wait(r"^\+UPLOAD: done, 3 sent, 7 unchanged, 0 failed", 30)
+    d.wait(r"^\+UPLOAD: done, 3 sent, 7 unchanged, 0 removed", 30)
     check("10 clips, 0 damaged" in d.cmd("list"), "repaired and complete")
     d.cmd("call 1 4 2")
     d.wait(r"^\+CALL: ended, finished")
@@ -374,6 +375,76 @@ def test_damage_and_upload():
     (new / "audio/zone/004.ima").unlink()
     files = lambda root: {f.relative_to(root): f.read_bytes() for f in root.rglob("*.ima")}
     check(files(T / "saved") == files(new), "a saved partition opens with littlefs-python")
+    d.stop()
+    ph.stop()
+
+
+def test_partial_update():
+    """Clips are changed, added and removed while the device is running and being used."""
+    ph = Phone("partial", "--auto-answer", 0.1)
+    d = Device(ph, IMAGE)
+    d.cmd("sim wait")                                       # module ready, start-up check done
+    check(re.search(r"^\[boot\] set [0-9a-f]{8}, 9 clips, complete", d.out, re.M), "complete at the start", d.out)
+    d.cmd("set repeats 1")
+    new = changed_library("partial")                        # zone 3 changed, zone 4 added
+    (new / "audio/area/003.ima").unlink()                   # and area 3 removed
+    set_id = pack.write_manifest(new)
+
+    # Starts during a call: waits for it, and the call is not disturbed.
+    d.cmd("call 1 3 2")
+    d.wait(r"^\+CALL: playing")
+    d.cmd(f"sim sync {new}")
+    d.wait(r"^\+UPLOAD: paused, clips are in use")
+    d.wait(r"^\+CALL: ended, finished")
+    heard_exactly(ph, (1, 3, 2))
+    m = d.wait(r"^\+UPLOAD: new set ([0-9a-f]{8}), 9 clips")
+    check(int(m[1], 16) == set_id, "the set has the number pack.py gave it")
+    d.wait(r"^\+UPLOAD: area 3 removed")
+    d.wait(r"^\+UPLOAD: done, 2 sent, 7 unchanged, 1 removed", 30)
+    check(f"set {set_id:08x}, 9 clips, complete, all audio checked" in d.cmd("verify full"), "complete")
+    d.cmd("call 1 3 2")                                     # without a restart
+    d.wait(r"^\+CALL: ended, finished")
+    want = silence(1000) + silence(200).join([PCM["area", 1], PCM["area", 2], PCM["alarm", 2]])
+    check(ph.heard()[:len(want)] == want, "the next call has the new clip")
+
+    before = d.out.count("stored")
+    d.cmd(f"sim sync {new}")                                # the same set again: nothing is written
+    d.wait(r"^\+UPLOAD: done, 0 sent, 9 unchanged, 0 removed", 30)
+    check(d.out.count("stored") == before, "nothing to do")
+
+    # The power fails during the first clip. The device says so, plays what it has, and finishes later.
+    d.cmd("sim timing worst")
+    d.cmd("sim power-cut 12")
+    d.cmd(f"sim sync {LIB}")                                # back to the old set: area 3, zone 3
+    d.wait(r"^\[boot\] restarted after a power cut", 30)
+    d.cmd("sim wait")
+    check(re.search(r"^\[boot\] set [0-9a-f]{8} INCOMPLETE: [12] of 9 clips to go", d.out, re.M), "noticed at the start", d.out)
+    check("INCOMPLETE" in d.cmd("verify"), "verify agrees")
+    d.cmd("set repeats 1")
+    d.cmd("call 1 3 2")
+    d.wait(r"^\+CALL: zone 3 is not the version in the manifest, playing it anyway")
+    d.wait(r"^\+CALL: ended, finished")
+    check(ph.heard()[:len(want)] == want, "it still plays")
+    d.cmd("sim power-cut 100000")
+    d.cmd(f"sim sync {LIB}")
+    d.wait(r"^\+UPLOAD: done", 60)
+    d.cmd("call 1 3 2")
+    d.wait(r"^\+CALL: ended, finished")
+    heard_exactly(ph, (1, 3, 2))
+    check("not the version" not in d.out[d.out.rindex("+UPLOAD: done"):], "up to date again")
+
+    # A folder that does not match its manifest, or has none.
+    (new / "audio/zone/004.ima").write_bytes((LIB / "audio/zone/001.ima").read_bytes())
+    d.cmd(f"sim sync {new}")
+    d.wait(r"^\+UPLOAD: zone 4 rejected")
+    d.wait(r"^\+UPLOAD: INCOMPLETE")
+    check("zone    4  missing" in d.cmd("verify"), "verify names the clip")
+    (new / "audio/manifest.bin").unlink()
+    d.cmd(f"sim sync {new}")
+    d.wait(r"^\+UPLOAD: failed, no manifest")
+    d.cmd("sim corrupt area 1")                             # only the full check reads the audio
+    check("area    1  DAMAGED" not in d.cmd("verify"), "quick")
+    check("area    1  DAMAGED" in d.cmd("verify full"), "full")
     d.stop()
     ph.stop()
 
@@ -393,7 +464,7 @@ def test_power_cuts():
         check(int(damaged[1]) >= 9 and int(damaged[2]) <= 1, f"after a cut at write {n}", damaged[0])
         d.cmd("sim power-cut 100000")                       # disarm
         d.cmd(f"sim sync {new}")
-        d.wait(r"^\+UPLOAD: done, \d+ sent, \d+ unchanged, 0 failed", 30)
+        d.wait(r"^\+UPLOAD: done, \d+ sent, \d+ unchanged, 0 removed", 30)
         check("10 clips, 0 damaged" in d.cmd("list"), f"upload completes after a cut at write {n}")
     check(d.out.count("power lost during a flash write") >= 10, "the power really failed")
     d.stop()

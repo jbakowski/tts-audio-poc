@@ -82,6 +82,19 @@ def clip_file(data, codec, frames, gap_ms, label):
     return head + struct.pack("<I", zlib.crc32(data, zlib.crc32(head))) + data
 
 
+def write_manifest(root):
+    """Lists every clip file with its size and CRC, as in src/clip_set.h. Returns the number of the set."""
+    entries = []
+    for category, name in enumerate(messages.CATEGORIES):
+        for f in (root / "audio" / name).glob("*.ima"):
+            entries.append((category, int(f.stem), f.stat().st_size, struct.unpack("<I", f.read_bytes()[60:64])[0]))
+    body = b"".join(struct.pack("<BBHII", c, 0, n, size, crc) for c, n, size, crc in sorted(entries))
+    head = struct.pack("<IBBH", 0x4E414D43, 1, 0, len(entries))
+    crc = zlib.crc32(body, zlib.crc32(head))
+    (root / "audio/manifest.bin").write_bytes(head + struct.pack("<I", crc) + body)
+    return crc
+
+
 def build_image(root, image):
     """littlefs-python's own command, so any machine with the package can do this step."""
     from littlefs import lfs
@@ -137,9 +150,10 @@ def main():
     for name, data in files.items():
         (a.output / name).parent.mkdir(parents=True, exist_ok=True)
         (a.output / name).write_bytes(data)
+    set_id = write_manifest(a.output)
     image = a.output.with_suffix(".lfs")
     build_image(a.output, image)
-    print(f"\n{image}: {len(files)} clips, {image.stat().st_size:,} bytes, codec {a.codec}")
+    print(f"\n{image}: {len(files)} clips, {image.stat().st_size:,} bytes, codec {a.codec}, set {set_id:08x}")
 
 
 if __name__ == "__main__":

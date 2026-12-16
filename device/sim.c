@@ -1,7 +1,6 @@
 /* Simulator-only commands: faults, time, uploads from a host folder, reboot. */
 #define _GNU_SOURCE
 #include "device.h"
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -73,14 +72,7 @@ static void on_power_lost(void)
 /* ---- uploads, as the configuration link would do them: in the background ---- */
 
 static QueueHandle_t uploads;
-static volatile bool uploading;
-
-static bool same_on_device(uint8_t c, uint16_t id, uint32_t crc)
-{
-    static clip_reader_t r;
-    clip_header_t h;
-    return storage_check(&r, c, id, &h) == STORE_OK && h.crc32 == crc;
-}
+static volatile bool uploading, checking = true;
 
 /* Runs one store operation; while clips are in use it waits and tries again. */
 #define RETRY(st, expr) do { bool told_ = false; for (;;) { \
@@ -89,53 +81,166 @@ static bool same_on_device(uint8_t c, uint16_t id, uint32_t crc)
         if (!told_) console_line("+UPLOAD: paused, clips are in use"); \
         told_ = true; vTaskDelay(pdMS_TO_TICKS(50)); } } while (0)
 
-static store_status_t send_clip(int fd, const clip_header_t *h, uint8_t c, uint16_t id)
+static bool host_read(int fd, void *buf, size_t len, off_t at)
+{
+    for (size_t done = 0; done < len; ) {
+        const ssize_t n = pread(fd, (char *)buf + done, len - done, at + (off_t)done);
+        if (n > 0) done += (size_t)n;
+        else if (n == 0 || errno != EINTR) return false;     /* EINTR: the tick */
+    }
+    return true;
+}
+
+/* The rest of a file, after its header, into the file that has been begun. */
+static store_status_t send_rest(int fd, off_t at, uint32_t left)
 {
     static uint8_t buf[512];
-    store_status_t st;
-    RETRY(st, clip_put_begin(&store, c, id, h));
-    while (st == STORE_OK) {
-        const ssize_t n = read(fd, buf, sizeof buf);
-        if (n < 0) continue;                     /* interrupted by the tick */
-        if (n == 0) break;
-        RETRY(st, clip_put_write(&store, buf, (uint32_t)n));
+    store_status_t st = STORE_OK;
+    for (; left && st == STORE_OK; ) {
+        const uint32_t n = left < sizeof buf ? left : (uint32_t)sizeof buf;
+        if (!host_read(fd, buf, n, at)) st = STORE_BAD;
+        else RETRY(st, clip_put_write(&store, buf, n));
+        at += (off_t)n;
+        left -= n;
     }
     if (st == STORE_OK) RETRY(st, clip_put_commit(&store));
+    else { storage_lock(UINT32_MAX); clip_put_abort(&store); storage_unlock(); }
     return st;
+}
+
+static store_status_t send_clip(const char *dir, const manifest_entry_t *e)
+{
+    static char path[256];
+    clip_header_t h;
+    store_status_t st = STORE_BAD;
+    snprintf(path, sizeof path, "%s/audio/%s/%03u.ima", dir, clip_category_names[e->category], e->id);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && host_read(fd, &h, sizeof h, 0) && h.crc32 == e->crc32 && e->size > sizeof h) {
+        RETRY(st, clip_put_begin(&store, e->category, e->id, &h));
+        if (st == STORE_OK) st = send_rest(fd, sizeof h, e->size - (uint32_t)sizeof h);
+    }
+    if (fd >= 0) close(fd);
+    if (st == STORE_OK) console_line("+UPLOAD: %s %u stored, \"%s\"", clip_category_names[e->category], e->id, h.label);
+    else if (st != STORE_FULL) console_line("+UPLOAD: %s %u rejected", clip_category_names[e->category], e->id);
+    return st;
+}
+
+static manifest_reader_t manifest;
+
+static store_status_t send_manifest(int fd, const manifest_header_t *h)
+{
+    store_status_t st;
+    storage_lock(UINT32_MAX);
+    st = manifest_open(&store, &manifest);
+    const bool same = st == STORE_OK && manifest.hdr.crc32 == h->crc32;
+    manifest_close(&store, &manifest);
+    storage_unlock();
+    if (same) return STORE_OK;
+    RETRY(st, manifest_put_begin(&store, h));
+    if (st == STORE_OK) st = send_rest(fd, sizeof *h, h->count * (uint32_t)sizeof(manifest_entry_t));
+    if (st == STORE_OK) console_line("+UPLOAD: new set %08x, %u clips", (unsigned)h->crc32, h->count);
+    return st;
+}
+
+/* Before anything is sent, to make room. */
+static unsigned remove_extra_clips(void)
+{
+    static clip_walk_t walk;
+    manifest_entry_t e;
+    unsigned removed = 0;
+    uint16_t id;
+    memset(&walk, 0, sizeof walk);
+    for (;;) {
+        storage_lock(UINT32_MAX);
+        store_status_t st = clip_walk(&store, &walk, &id);
+        const bool extra = st == STORE_OK && manifest_find(&store, &manifest, walk.category, id, &e) == STORE_NOT_FOUND;
+        storage_unlock();
+        if (st != STORE_OK) break;
+        if (!extra) continue;
+        RETRY(st, clip_remove(&store, walk.category, id));
+        if (st == STORE_OK) { removed++; console_line("+UPLOAD: %s %u removed", clip_category_names[walk.category], id); }
+    }
+    storage_lock(UINT32_MAX);
+    clip_walk_end(&store, &walk);
+    storage_unlock();
+    return removed;
+}
+
+/* Sends every clip the device asks for. On a nearly full partition a clip may only fit once others
+ * have been replaced by shorter ones, so this repeats as long as it helps. */
+static bool send_clips(const char *dir, bool full, unsigned *sent)
+{
+    static clip_reader_t r;
+    for (;;) {
+        unsigned stored = 0, no_room = 0;
+        bool failed = false;
+        for (uint16_t i = 0; i < manifest.hdr.count; i++) {
+            manifest_entry_t e;
+            storage_lock(UINT32_MAX);
+            store_status_t st = manifest_entry(&store, &manifest, i, &e);
+            storage_unlock();
+            if (st != STORE_OK) return false;
+            if (storage_clip_state(&r, &e, full) == CLIP_CURRENT) continue;
+            st = send_clip(dir, &e);
+            if (st == STORE_OK) stored++;
+            else if (st == STORE_FULL) no_room++;
+            else failed = true;
+        }
+        *sent += stored;
+        if (failed) return false;
+        if (no_room == 0) return true;
+        if (stored == 0) { console_line("+UPLOAD: %u clips do not fit", no_room); return false; }
+    }
+}
+
+/* The app's side of an update and the device's, in one task. The app only needs the manifest and
+ * the clip files; what to send follows from what the device reports. */
+static void update(const char *dir)
+{
+    static char path[256];
+    manifest_header_t h;
+    unsigned sent = 0;
+
+    snprintf(path, sizeof path, "%s/%s", dir, MANIFEST_PATH);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || !host_read(fd, &h, sizeof h, 0)) {
+        console_line("+UPLOAD: failed, no manifest in %s (tools/pack.py writes one)", dir);
+        if (fd >= 0) close(fd);
+        return;
+    }
+    store_status_t st = send_manifest(fd, &h);
+    close(fd);
+    if (st == STORE_OK) {
+        storage_lock(UINT32_MAX);
+        st = manifest_open(&store, &manifest);
+        storage_unlock();
+    }
+    if (st != STORE_OK) {
+        console_line("+UPLOAD: failed, %s; nothing was changed", st == STORE_FULL ? "the set does not fit" : "the manifest is rejected");
+        return;
+    }
+    const unsigned removed = remove_extra_clips(), clips = manifest.hdr.count;
+    bool good = send_clips(dir, false, &sent);               /* what is missing or has changed: quick to find */
+    if (good) {
+        console_line("+UPLOAD: every clip is in place, checking the audio");
+        good = send_clips(dir, true, &sent);                 /* and what has been damaged since */
+    }
+    storage_lock(UINT32_MAX);
+    manifest_close(&store, &manifest);
+    storage_unlock();
+    console_line("+UPLOAD: %s, %u sent, %u unchanged, %u removed", good ? "done" : "INCOMPLETE", sent,
+                 sent < clips ? clips - sent : 0, removed);
 }
 
 static void upload_task(void *arg)
 {
-    static char dir[160], path[512];
+    static char dir[160];
     (void)arg;
+    storage_set_report();
+    checking = false;
     for (;;) {
-        unsigned sent = 0, same = 0, failed = 0;
         xQueueReceive(uploads, dir, portMAX_DELAY);
-        for (uint8_t c = 0; c < CLIP_CATEGORIES && !failed; c++) {
-            snprintf(path, sizeof path, "%s/audio/%s", dir, clip_category_names[c]);
-            DIR *d = opendir(path);              /* the only malloc in any task, so it cannot deadlock */
-            if (!d) continue;
-            for (struct dirent *e; !failed && (e = readdir(d)); ) {
-                char *end;
-                clip_header_t h;
-                const unsigned long id = strtoul(e->d_name, &end, 10);
-                if (end == e->d_name || strcmp(end, ".ima") || id > 65535) continue;
-                snprintf(path, sizeof path, "%s/audio/%s/%s", dir, clip_category_names[c], e->d_name);
-                const int fd = open(path, O_RDONLY | O_CLOEXEC);
-                if (fd < 0 || read(fd, &h, sizeof h) != (ssize_t)sizeof h) {
-                    failed++;
-                } else if (same_on_device(c, (uint16_t)id, h.crc32)) {
-                    same++;
-                } else {
-                    const store_status_t st = send_clip(fd, &h, c, (uint16_t)id);
-                    if (st == STORE_OK) { sent++; console_line("+UPLOAD: %s %lu stored, \"%s\"", clip_category_names[c], id, h.label); }
-                    else { failed++; console_line("+UPLOAD: %s %lu %s", clip_category_names[c], id, st == STORE_FULL ? "does not fit" : "rejected"); }
-                }
-                if (fd >= 0) close(fd);
-            }
-            closedir(d);
-        }
-        console_line("+UPLOAD: done, %u sent, %u unchanged, %u failed", sent, same, failed);
+        update(dir);
         uploading = false;
     }
 }
@@ -227,7 +332,7 @@ void sim_command(int argc, char **argv)
         cmd_save(arg);
     } else if (!strcmp(sub, "wait")) {           /* for scripts */
         if (v) vTaskDelay(pdMS_TO_TICKS((uint32_t)v));
-        else while (call_status().active || uploading || !strcmp(call_status().state, "starting module")) vTaskDelay(pdMS_TO_TICKS(20));
+        else while (call_status().active || uploading || checking || !strcmp(call_status().state, "starting module")) vTaskDelay(pdMS_TO_TICKS(20));
         ok();
     } else if (!strcmp(sub, "exit")) {
         device_exit(0);
@@ -235,7 +340,7 @@ void sim_command(int argc, char **argv)
         console_line("  sim flash-busy MS            flash cannot be read for a while");
         console_line("  sim timing typical|worst|off flash speed");
         console_line("  sim corrupt zone 2           flip one bit in a clip");
-        console_line("  sim sync [FOLDER]            upload new or changed clips, in the background (library)");
+        console_line("  sim sync [FOLDER]            update to the clips in a folder, in the background (library)");
         console_line("  sim power-cut [N]            cut the power now, or during flash write N from now");
         console_line("  sim reboot                   restart; the flash keeps its contents");
         console_line("  sim save FILE                write the littlefs partition to a file");

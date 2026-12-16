@@ -1,12 +1,12 @@
 /* gsm_poc image  FLASH.img CLIPS.lfs                       program a littlefs image, as in production
- * gsm_poc sync   FLASH.img DIR                             send only new or changed clips from DIR
+ * gsm_poc sync   FLASH.img DIR                             update to the clips in DIR, sending only what differs
  * gsm_poc list   FLASH.img                                 show the clips on the device
  * gsm_poc play   FLASH.img AREA ZONE ALARM OUT.wav                   render the message to a file */
 #define _GNU_SOURCE
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "clip_set.h"
 #include "flash_sim.h"
 #include "player.h"
 
@@ -51,41 +51,65 @@ static bool on_device(uint8_t category, uint16_t id, clip_header_t *h)
     return good;
 }
 
-/* What the configuration app would do over its link: compare CRCs, send what differs. */
+static store_status_t send_file(FILE *f)
+{
+    uint8_t buf[512];
+    store_status_t st = STORE_OK;
+    for (size_t n; st == STORE_OK && (n = fread(buf, 1, sizeof buf, f)) > 0; )
+        st = clip_put_write(&store, buf, (uint32_t)n);
+    if (st == STORE_OK) st = clip_put_commit(&store);
+    clip_put_abort(&store);
+    return st;
+}
+
+/* What the configuration app would do over its link: the manifest first, then what the device lacks. */
 static int cmd_sync(const char *img, const char *dir)
 {
+    static manifest_reader_t m;
+    static clip_walk_t walk;
     char path[1024];
-    uint8_t buf[512];
-    int sent = 0, same = 0;
+    manifest_header_t mh;
+    manifest_entry_t e;
+    clip_header_t h;
+    uint16_t id;
+    int sent = 0, same = 0, removed = 0;
     if (flash_sim_load(img)) return die("flash image is not 64 MB");
     if (clip_store_mount(&store) != STORE_OK) return die("partition does not mount; program an image first");
-    for (uint8_t c = 0; c < CLIP_CATEGORIES; c++) {
-        struct dirent **list;
-        snprintf(path, sizeof path, "%s/audio/%s", dir, clip_category_names[c]);
-        int count = scandir(path, &list, NULL, alphasort);
-        for (int i = 0; i < count; i++) {
-            clip_header_t h, dev;
-            char *end;
-            const unsigned long id = strtoul(list[i]->d_name, &end, 10);
-            snprintf(path, sizeof path, "%s/audio/%s/%s", dir, clip_category_names[c], list[i]->d_name);
-            free(list[i]);
-            if (strcmp(end, ".ima") || id > 65535) continue;
-            FILE *f = fopen(path, "rb");
-            if (!f || fread(&h, sizeof h, 1, f) != 1) return die(path);
-            if (on_device(c, (uint16_t)id, &dev) && dev.crc32 == h.crc32) { same++; fclose(f); continue; }
-            store_status_t st = clip_put_begin(&store, c, (uint16_t)id, &h);
-            for (size_t n; st == STORE_OK && (n = fread(buf, 1, sizeof buf, f)) > 0; )
-                st = clip_put_write(&store, buf, (uint32_t)n);
-            if (st == STORE_OK) st = clip_put_commit(&store);
-            fclose(f);
-            if (st != STORE_OK) return die(st == STORE_FULL ? "partition is full" : "clip rejected");
-            printf("sent %s %lu\n", clip_category_names[c], id);
-            sent++;
-        }
-        if (count >= 0) free(list);
+
+    snprintf(path, sizeof path, "%s/%s", dir, MANIFEST_PATH);
+    FILE *f = fopen(path, "rb");
+    if (!f || fread(&mh, sizeof mh, 1, f) != 1) return die("no manifest; make the folder with tools/pack.py");
+    if (manifest_open(&store, &m) != STORE_OK || m.hdr.crc32 != mh.crc32) {
+        manifest_close(&store, &m);
+        store_status_t st = manifest_put_begin(&store, &mh);
+        if (st == STORE_OK) st = send_file(f);
+        if (st != STORE_OK) return die(st == STORE_FULL ? "the set does not fit" : "manifest rejected");
+        if (manifest_open(&store, &m) != STORE_OK) return die("cannot read the manifest back");
     }
+    fclose(f);
+    while (clip_walk(&store, &walk, &id) == STORE_OK)
+        if (manifest_find(&store, &m, walk.category, id, &e) == STORE_NOT_FOUND) {
+            if (clip_remove(&store, walk.category, id) != STORE_OK) return die("cannot remove a clip");
+            printf("removed %s %u\n", clip_category_names[walk.category], id);
+            removed++;
+        }
+    for (uint16_t i = 0; i < m.hdr.count; i++) {
+        clip_header_t dev;
+        if (manifest_entry(&store, &m, i, &e) != STORE_OK) return die("cannot read the manifest");
+        if (on_device(e.category, e.id, &dev) && dev.crc32 == e.crc32) { same++; continue; }
+        snprintf(path, sizeof path, "%s/audio/%s/%03u.ima", dir, clip_category_names[e.category], e.id);
+        f = fopen(path, "rb");
+        if (!f || fread(&h, sizeof h, 1, f) != 1 || h.crc32 != e.crc32) return die(path);
+        store_status_t st = clip_put_begin(&store, e.category, e.id, &h);
+        if (st == STORE_OK) st = send_file(f);
+        fclose(f);
+        if (st != STORE_OK) return die(st == STORE_FULL ? "partition is full" : "clip rejected");
+        printf("sent %s %u\n", clip_category_names[e.category], e.id);
+        sent++;
+    }
+    manifest_close(&store, &m);
     if (flash_sim_save(img)) return die("cannot save the flash image");
-    printf("%d clip(s) sent, %d unchanged\n", sent, same);
+    printf("set %08x: %d clip(s) sent, %d unchanged, %d removed\n", mh.crc32, sent, same, removed);
     return 0;
 }
 

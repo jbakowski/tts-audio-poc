@@ -16,6 +16,22 @@ static volatile uint32_t current_call, lowest_buffer_ms;
 void player_lock(void) { taskENTER_CRITICAL(); }
 void player_unlock(void) { taskEXIT_CRITICAL(); }
 
+/* Which of the opened clips are not the ones in the manifest: an update is unfinished. */
+static uint8_t outdated_clips(const uint16_t ids[PLAYER_CLIPS])
+{
+    static manifest_reader_t m;
+    manifest_entry_t entry;
+    uint8_t bits = 0;
+    if (player.clip_count == 0 || manifest_open(&store, &m) != STORE_OK) return 0;
+    for (uint8_t i = 0; i < player.clip_count; i++) {
+        const uint8_t c = player.clip_category[i];
+        if (manifest_find(&store, &m, c, ids[c], &entry) != STORE_OK || entry.crc32 != player.clip[i].hdr.crc32)
+            bits |= (uint8_t)(1u << c);
+    }
+    manifest_close(&store, &m);
+    return bits;
+}
+
 static void prepare(const cmd_t *c)
 {
     event_t e = { .type = EV_PREPARED, .call = c->call };
@@ -25,6 +41,7 @@ static void prepare(const cmd_t *c)
     current_call = c->call;
     lowest_buffer_ms = UINT32_MAX;
     xSemaphoreGive(player_mutex);
+    e.outdated = outdated_clips(c->ids);
     player_service(&player);                     /* prefill while the phone still rings */
     storage_unlock();
     e.missing = player.missing_clips;

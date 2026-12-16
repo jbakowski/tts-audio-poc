@@ -66,16 +66,15 @@ typedef struct {
     uint8_t prog_cache[CLIP_CACHE_SIZE];
     uint32_t lookahead[CLIP_LOOKAHEAD / 4u];
     bool mounted;
-    uint8_t open_readers;
+    uint8_t open_readers, open_manifests;
 
-    /* The one clip being written. */
+    /* The one file being written: a clip or the manifest. */
     lfs_file_t put_file;
     struct lfs_file_config put_cfg;
     uint8_t put_cache[CLIP_CACHE_SIZE];
-    clip_header_t put_hdr;
-    uint8_t put_category;
+    const char *put_folder;                       /* NULL for the manifest */
     uint16_t put_id;
-    uint32_t put_left, put_crc;
+    uint32_t put_left, put_crc, put_want;         /* bytes to come, CRC so far, CRC expected */
     bool putting;
 } clip_store_t;
 
@@ -87,6 +86,7 @@ store_status_t clip_store_used_blocks(clip_store_t *s, uint32_t *used);
 
 #define CLIP_PATH_SIZE 24u
 bool clip_path(char out[CLIP_PATH_SIZE], uint8_t category, uint16_t id);
+bool clip_parse_name(const char *name, uint16_t *id);                  /* "004.ima" */
 
 /* Opens a clip and checks its header and size. A zeroed reader is a closed one. */
 store_status_t clip_open(clip_store_t *s, clip_reader_t *r, uint8_t category, uint16_t id);

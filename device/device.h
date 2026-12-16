@@ -16,6 +16,7 @@
 #include "queue.h"
 #include "semphr.h"
 #include "stream_buffer.h"
+#include "clip_set.h"
 #include "clip_store.h"
 #include "player.h"
 
@@ -66,7 +67,14 @@ bool storage_lock(uint32_t timeout_ms);
 void storage_unlock(void);
 /* Checks a stored clip's CRC, giving other tasks a turn after every chunk. One reader per task. */
 store_status_t storage_check(clip_reader_t *r, uint8_t category, uint16_t id, clip_header_t *h);
+/* Compares the stored clips with the manifest, one clip per turn. full also reads all audio.
+ * show prints every difference. STORE_NOT_FOUND: there is no manifest. */
+typedef struct { uint32_t set; unsigned clips, missing, other, damaged, extra; } set_report_t;
+store_status_t storage_check_set(bool full, bool show, set_report_t *out);
+bool set_complete(const set_report_t *r);
+clip_state_t storage_clip_state(clip_reader_t *r, const manifest_entry_t *e, bool full);
 void storage_boot_report(void);
+void storage_set_report(void);
 
 /* ---- audio.c ---- */
 typedef struct { uint32_t underrun_ms, missing, buffered_ms, lowest_buffer_ms; bool read_failed; } audio_stats_t;
@@ -86,6 +94,7 @@ typedef struct {
     event_type_t type;
     uint32_t call;                               /* call number, for audio events */
     uint32_t missing;
+    uint8_t outdated;                            /* EV_PREPARED: bit per category, not the clip in the manifest */
     char labels[PLAYER_CLIPS][CLIP_LABEL_SIZE];  /* EV_PREPARED: empty for a missing clip */
     uint16_t ids[PLAYER_CLIPS];
     char number[21];

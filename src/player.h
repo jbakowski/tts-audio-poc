@@ -26,6 +26,7 @@ typedef struct {
     clip_store_t *store;
     player_config_t cfg;
     clip_reader_t clip[PLAYER_CLIPS];                    /* open for the whole message */
+    uint8_t clip_category[PLAYER_CLIPS];                 /* a missing clip leaves no gap */
     uint8_t clip_count;
 
     /* Flash side: runs ahead of the decoder, across clip boundaries. */
