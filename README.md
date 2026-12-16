@@ -12,7 +12,7 @@ message made of three clips:
 The device is one C process running FreeRTOS tasks, with a UART command line. The cellular module and the phone at the other end are a
 separate process, so you can answer, listen and hang up.
 
-Branches: `littlefs` is this version. `main` has the first POC, with a packed clip library and no simulator.
+Changes are listed in [CHANGELOG.md](CHANGELOG.md). Branches: `littlefs` is this version. `main` has the first POC, with a packed clip library and no simulator.
 
 ## Start
 
