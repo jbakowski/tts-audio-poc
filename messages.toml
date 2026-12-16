@@ -5,8 +5,8 @@
 
 [elevenlabs]
 voice_id = ""                           # required: run "make voices" and paste an ID here
-model_id = "eleven_multilingual_v2"     # or eleven_v4, the newer and more expressive one
-#language_code = "pl"                   # not supported by eleven_multilingual_v2
+model_id = "eleven_v4"
+language = "en"                         # language of the texts below: en, pl, de and so on (ISO 639-1)
 seed = 1                                # same text and seed: (nearly) the same recording
 context = true                          # tell the voice what comes before and after each part
 

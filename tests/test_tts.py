@@ -62,9 +62,9 @@ server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
-def config(areas, voice=VOICE, model="eleven_multilingual_v2", alarm="Burglary"):
+def config(areas, voice=VOICE, model="eleven_v4", alarm="Burglary", language='language = "pl"'):
     rows = "".join(f'{n} = "{t}"\n' for n, t in areas.items())
-    (W / "messages.toml").write_text(f'[elevenlabs]\nvoice_id = "{voice}"\nmodel_id = "{model}"\nseed = 7\n'
+    (W / "messages.toml").write_text(f'[elevenlabs]\nvoice_id = "{voice}"\nmodel_id = "{model}"\n{language}\nseed = 7\n'
                                      f'[elevenlabs.voice_settings]\nstability = 0.7\n[area]\n{rows}'
                                      f'[zone]\n1 = "Wejście główne"\n[alarm]\n1 = "{alarm}"\n2 = "Fire alarm!"\n')
 
@@ -108,7 +108,7 @@ ok("voices, dry run, missing and wrong key")
 
 out, paid = tts()
 check(paid == ["Building complex number four.", "North warehouse.", "Wejście główne.", "Burglary.", "Fire alarm!"], "texts", out)
-check(requests[2] == {"text": "Wejście główne.", "model_id": "eleven_multilingual_v2", "seed": 7, "voice_settings": {"stability": 0.7},
+check(requests[2] == {"text": "Wejście główne.", "model_id": "eleven_v4", "language_code": "pl", "seed": 7, "voice_settings": {"stability": 0.7},
                       "previous_text": "Building complex number four.", "next_text": "Burglary."}, "request", requests[2])
 check("previous_text" not in requests[0] and "next_text" not in requests[4], "nothing before an area or after an alarm")
 with wave.open(str(clips / "zone_001.wav")) as w:
@@ -159,7 +159,19 @@ check("No such voice" in out and "check voice_id" in out and out.count("FAILED")
 config({1: "South gate"}, model="eleven_v3")
 out, paid = tts()
 check(len(paid) == 4 and not any("next_text" in b or "previous_text" in b for b in requests), "no context for v3")
+for language in ("", 'language = "Polish"'):
+    config({1: "South gate"}, language=language)
+    out, paid = tts(ok=False)
+    check("Set the language" in out and not paid, "no valid language", out)
+config({1: "South gate"}, model="eleven_multilingual_v2")
+out, paid = tts(ok=False)
+check("Set model_id to eleven_v4" in out and not paid, "a model without language selection", out)
 ok("errors")
+
+config({1: "South gate"}, language='language = "de"')
+out, paid = tts()
+check(len(paid) == 4 and all(b["language_code"] == "de" for b in requests), "another language: everything again", requests)
+ok("the language is set explicitly")
 
 config({1: "Building complex number four", 2: "North warehouse"})
 tts()

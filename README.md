@@ -45,7 +45,8 @@ Until you make your own clips, the simulator uses synthetic placeholders from `s
 
 ## Your own messages
 
-**With ElevenLabs.** The texts and voice settings are in `messages.toml`.
+**With ElevenLabs.** The texts, their `language` and the voice are in `messages.toml`. A device holds one language. To
+change it, set `language` and translate the texts; the next `make tts` generates every clip again.
 
     read -rs ELEVENLABS_API_KEY && export ELEVENLABS_API_KEY    # paste the key, then Enter
     make voices                 # copy an ID into messages.toml as voice_id
@@ -169,5 +170,5 @@ These must match between `src/clip_store.h` and `tools/pack.py`. Both check the 
 - **Let the decoder wait for the clip store's mutex instead of polling it.** With polling, another task that took the
   mutex again and again starved the decoder and caused dropouts. Decode first, then wait briefly. Long reads such as a CRC
   check should release the mutex after every chunk.
-- No heap is used (`LFS_NO_MALLOC`). Allocate `player_t` (11.8 kB) and `clip_store_t` (1.7 kB) statically. Those are
+- No heap is used (`LFS_NO_MALLOC`). Allocate `player_t` (11.9 kB) and `clip_store_t` (1.7 kB) statically. Those are
   64-bit PC sizes; they will be slightly smaller on the STM32.

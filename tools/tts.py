@@ -7,7 +7,7 @@ touched.
 
 The API key is read from the environment variable ELEVENLABS_API_KEY.
 """
-import argparse, hashlib, json, os, sys, time, urllib.error, urllib.parse, urllib.request, wave
+import argparse, hashlib, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request, wave
 from pathlib import Path
 import messages
 
@@ -80,12 +80,12 @@ def spoken(text):
 def plan_requests(texts, cfg):
     """{(category, number): JSON body}. Each part is told what a listener hears before and after it."""
     first = {c: next((spoken(t) for (cat, _), t in texts.items() if cat == c), None) for c in messages.CATEGORIES}
-    model = cfg.get("model_id", "eleven_multilingual_v2")
+    model = cfg["model_id"]
     context = cfg.get("context", True) and not model.startswith("eleven_v3")          # v3 does not support it
     out = {}
     for (category, number), text in texts.items():
-        body = {"text": spoken(text), "model_id": model}
-        for name in ("seed", "language_code", "voice_settings"):
+        body = {"text": spoken(text), "model_id": model, "language_code": cfg["language"]}
+        for name in ("seed", "voice_settings"):
             if name in cfg:
                 body[name] = cfg[name]
         i = messages.CATEGORIES.index(category)
@@ -128,6 +128,11 @@ def main():
         texts, cfg = messages.load(a.messages)
     except (messages.MessagesError, ApiError) as e:
         sys.exit(str(e))
+    cfg.setdefault("model_id", "eleven_v4")
+    if not re.fullmatch("[a-z]{2,3}", str(cfg.get("language", ""))):
+        sys.exit(f'Set the language of the texts in {a.messages}, under [elevenlabs]: language = "en", "pl" and so on')
+    if "multilingual_v2" in cfg["model_id"]:
+        sys.exit(f"{cfg['model_id']} cannot be told which language to use. Set model_id to eleven_v4 in {a.messages}")
     voice = str(cfg.get("voice_id", "")).strip()
     if not voice and not a.dry_run:
         sys.exit(f"Choose a voice: run 'make voices' and put its ID in {a.messages} as voice_id")
@@ -174,7 +179,7 @@ def main():
             todo.append((k, name, body, made_from))
 
     total = sum(len(body["text"]) for _, _, body, _ in todo)
-    print(f"{len(todo)} to generate ({total} characters), {unchanged} unchanged")
+    print(f"{len(todo)} to generate ({total} characters), {unchanged} unchanged; {cfg['model_id']}, language {cfg['language']}")
     if a.dry_run:
         for (category, number), _, body, _ in todo:
             print(f"  {category} {number}: {body['text']}")
