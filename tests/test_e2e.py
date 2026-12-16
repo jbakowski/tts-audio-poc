@@ -96,7 +96,42 @@ back = {f.relative_to(T / "out"): f.read_bytes() for f in (T / "out/audio").rglo
 check(r.returncode == 0 and same == back, "littlefs-python reads back what the C library wrote")
 run(POC, "sync", img, lib)
 
-# 3. Files users will get wrong
+# 3. Looking inside an image
+def inspect(image, *args):
+    before = image.read_bytes()
+    r = run(sys.executable, ROOT / "tools/inspect_fs.py", image, *args)
+    if "Traceback" in r.stderr or image.read_bytes() != before:
+        check(False, "inspecting never fails or changes the file", r.stderr)
+    return r
+
+
+r = inspect(lfs_img, "--wav", T / "wavs")
+check(r.returncode == 0 and "Building complex number four" in r.stdout and "ok, 9 clips" in r.stdout, "a good image passes")
+check(all(wav(T / f"wavs/{c}_{i:03}.wav") == pcm for (c, i), pcm in parts.items()), "its clips can be exported as WAV")
+check(inspect(img).returncode == 0 and inspect(part).returncode == 0, "flash dumps and saved partitions open too")
+good = lfs_img.read_bytes()
+broken = T / "broken.lfs"
+sample = (lib / "audio/alarm/003.ima").read_bytes()[20000:20064]
+at = good.index(sample)
+broken.write_bytes(good[:at] + bytes([good[at] ^ 1]) + good[at + 1:])
+r = inspect(broken)
+check(r.returncode == 1 and "alarm 3: DAMAGED" in r.stderr, "one wrong bit is found")
+tree = T / "wrong-set"
+for f in (lib / "audio").rglob("*.*"):
+    (tree / f.relative_to(lib)).parent.mkdir(parents=True, exist_ok=True)
+    (tree / f.relative_to(lib)).write_bytes(f.read_bytes())
+(tree / "audio/area/001.ima").unlink()
+(tree / "audio/area/007.ima").write_bytes((lib / "audio/area/002.ima").read_bytes())
+(tree / "audio/zone/001.ima").write_bytes((lib / "audio/zone/002.ima").read_bytes())
+run(sys.executable, "-m", "littlefs", "create", tree, broken, "--block-size", 4096, "--block-count", 3840, "--name-max", 31, "--compact", "--no-pad")
+r = inspect(broken)
+check(r.returncode == 1 and all(t in r.stderr for t in ("area 1: missing", "area 7: not in the set", "zone 1: other version")),
+      "clips that do not match the manifest are named")
+broken.write_bytes(os.urandom(200000))
+r = inspect(broken)
+check(r.returncode == 1 and "does not mount" in r.stderr, "junk is reported, not shown as an empty filesystem")
+
+# 4. Files users will get wrong
 bad = T / "bad"
 bad.mkdir()
 (bad / "area_001_text.mp3").write_text("not audio")

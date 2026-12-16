@@ -46,6 +46,11 @@ library.lfs: $(if $(shell find $(CLIPS) messages.toml tools/pack.py tools/messag
 	$(PYTHON) tools/pack.py $(CLIPS) library
 FORCE:
 
+# What is inside the littlefs image? Fails if anything in it is wrong. Another image: make inspect IMAGE=saved.lfs
+IMAGE ?= library.lfs
+inspect: $(if $(filter library.lfs,$(IMAGE)),library.lfs)
+	@$(PYTHON) tools/inspect_fs.py $(IMAGE)
+
 # Speech from messages.toml with ElevenLabs, into clips/. The second make sees the new files.
 tts:
 	$(PYTHON) tools/tts.py
@@ -71,7 +76,7 @@ test: gsm_poc gsm_device test_core
 test-san: gsm_device_san
 	GSM_DEVICE=gsm_device_san $(PYTHON) tests/test_device.py
 
-.PHONY: all FORCE tts voices samples test test-san listen sim clean
+.PHONY: all FORCE inspect tts voices samples test test-san listen sim clean
 
 # Telephone bandwidth only (300-3400 Hz at 8 kHz). Real calls also apply a speech codec such as AMR.
 listen: message.wav

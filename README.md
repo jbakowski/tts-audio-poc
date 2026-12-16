@@ -170,6 +170,16 @@ bandwidth. Both use `gsm_poc`, which works on a flash image file.
     ./gsm_poc sync  flash.img library        # update to the clips in a folder, sending only what differs
     ./gsm_poc list  flash.img                # clips on the device and space used
 
+**Look inside an image** before it is combined with the application:
+
+    make inspect                                   # library.lfs: every clip, CRCs, manifest, space used
+    make inspect IMAGE=saved.lfs                   # a partition from "sim save", or a 64 MB flash dump
+    python3 tools/inspect_fs.py --wav /tmp/clips   # and decode every clip to a WAV file
+
+It never changes the file, and it fails if anything in the image is wrong, so a build script can use it as a check. For
+browsing by hand, littlefs-python has a shell of its own: `littlefs-python repl library.lfs --block-size 4096
+--name-max 31`, with `tree`, `cat` and `xxd`. Careful: its `rm`, `mv` and `put` change the image file.
+
 `tools/pack.py` writes `library/audio/area/001.ima` and so on, the manifest, and `library.lfs`, an image of that folder built with
 `littlefs-python`. The image contains only the used blocks. littlefs erases the rest of the partition as it needs it.
 
