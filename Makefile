@@ -14,6 +14,8 @@ RTOS_SRC = $(wildcard $(RTOS)/*.c $(RTOS)/portable/Posix/*.c $(RTOS)/portable/Po
 RTOS_INC = -isystem $(RTOS)/include -isystem $(RTOS)/portable/Posix -Idevice
 DEVICE   = $(wildcard device/*.c)
 ID      ?= 1 2 1
+# Your own clips if there are any, otherwise the synthetic samples.
+CLIPS   ?= $(if $(shell ls clips 2>/dev/null | grep -E '^(area|zone|alarm)_'),clips,samples)
 
 all: gsm_poc gsm_device
 
@@ -39,11 +41,20 @@ gsm_device_san: $(DEVICE) $(wildcard device/*.h) $(CORE) $(HEADERS) liblfs_san.o
 test_core: tests/test_core.c $(CORE) $(HEADERS) liblfs_san.o
 	$(CC) $(CFLAGS) $(SAN) $(CORE) tests/test_core.c liblfs_san.o -o $@
 
-library.lfs: tools/pack.py $(wildcard clips/*)
-	$(PYTHON) tools/pack.py clips library
+# Built again when a source clip, its folder or a text is newer. (A shell test, so file names may have spaces.)
+library.lfs: $(if $(shell find $(CLIPS) messages.toml tools/pack.py tools/messages.py -newer library.lfs 2>/dev/null || echo missing),FORCE)
+	$(PYTHON) tools/pack.py $(CLIPS) library
+FORCE:
+
+# Speech from messages.toml with ElevenLabs, into clips/. The second make sees the new files.
+tts:
+	$(PYTHON) tools/tts.py
+	@$(MAKE) --no-print-directory library.lfs
+voices:
+	@$(PYTHON) tools/tts.py --voices
 
 samples:
-	tools/make_samples.sh clips
+	tools/make_samples.sh samples
 
 # From source files through a littlefs image to a WAV you can listen to.
 message.wav: gsm_poc library.lfs
@@ -54,12 +65,13 @@ test: gsm_poc gsm_device test_core
 	./test_core
 	$(PYTHON) tests/test_e2e.py
 	$(PYTHON) tests/test_device.py
+	$(PYTHON) tests/test_tts.py
 
 # The device tests again with address and undefined-behaviour checks.
 test-san: gsm_device_san
 	GSM_DEVICE=gsm_device_san $(PYTHON) tests/test_device.py
 
-.PHONY: all samples test test-san listen sim clean
+.PHONY: all FORCE tts voices samples test test-san listen sim clean
 
 # Telephone bandwidth only (300-3400 Hz at 8 kHz). Real calls also apply a speech codec such as AMR.
 listen: message.wav
@@ -69,7 +81,7 @@ listen: message.wav
 sim: gsm_device library.lfs
 	@tools/sim.sh library.lfs
 
-# Removes everything that can be built again. Your clips and the call recordings in calls/ stay.
+# Removes everything that can be built again. clips/ and the call recordings in calls/ stay.
 clean:
 	rm -f gsm_poc gsm_device gsm_device_san test_core liblfs.o liblfs_san.o librtos.o
 	rm -f flash.img library.lfs message.wav message-narrowband.wav

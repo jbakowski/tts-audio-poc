@@ -96,16 +96,23 @@ static void dir_close(lfs_dir_t *d)
     storage_unlock();
 }
 
+int shell_category(const char *word)
+{
+    int found = -1;
+    for (int c = 0; *word && c < CLIP_CATEGORIES; c++)
+        if (!strncmp(word, clip_category_names[c], strlen(word))) found = found < 0 ? c : -2;
+    return found < 0 ? -1 : found;               /* "a" could be area or alarm */
+}
+
 /* ---- calls ---- */
 
 static void cmd_call(int argc, char **argv)
 {
     event_t e = { .type = EV_START };
-    if (argc < 4 || argc > 5) { error("usage: call A B C [number]"); return; }
+    if (argc < 4 || argc > 5) { error("usage: call AREA ZONE ALARM [phone number], e.g. call 1 2 1"); return; }
     for (int i = 0; i < 3; i++) {
         uint32_t v;
         const char *s = argv[i + 1];
-        if (*s == "ABC"[i] || *s == "abc"[i]) s++;           /* A1 B2 C1 works too */
         char digits[8];
         snprintf(digits, sizeof digits, "%s", s);
         while (digits[0] == '0' && digits[1]) memmove(digits, digits + 1, strlen(digits));   /* 001 is 1, not octal */
@@ -141,7 +148,7 @@ static void cmd_status(int argc, char **argv)
     if (!s.active) {
         console_line("%s", s.state);
     } else {
-        console_line("%s for %u.%u s: A%u B%u C%u to %s", s.state, (unsigned)(s.state_ms / 1000u),
+        console_line("%s for %u.%u s: area %u, zone %u, alarm %u, to %s", s.state, (unsigned)(s.state_ms / 1000u),
                      (unsigned)(s.state_ms / 100u % 10u), s.ids[0], s.ids[1], s.ids[2], s.number);
         console_line("PCM buffer %u ms, lowest %u ms, dropouts %u ms", (unsigned)a.buffered_ms,
                      (unsigned)a.lowest_buffer_ms, (unsigned)a.underrun_ms);
@@ -179,11 +186,11 @@ static void cmd_list(int argc, char **argv)
     (void)argc; (void)argv;
     unsigned count = 0, bad = 0;
     if (!need_fs()) return;
-    for (uint8_t c = 'A'; c <= 'C'; c++) {
+    for (uint8_t c = 0; c < CLIP_CATEGORIES; c++) {
         char path[16];
         lfs_dir_t d;
         struct lfs_info info;
-        snprintf(path, sizeof path, "/audio/%c", c);
+        snprintf(path, sizeof path, "/audio/%s", clip_category_names[c]);
         if (dir_open(&d, path)) continue;
         while (dir_next(&d, &info) > 0) {
             uint16_t id;
@@ -191,8 +198,8 @@ static void cmd_list(int argc, char **argv)
             clip_header_t h = { .frame_count = 0 };
             const store_status_t st = storage_check(&r, c, id, &h);
             const uint32_t ms = h.frame_count * 20u;
-            console_line("%c %5u  %3u.%02u s  %7u bytes  %s", c, id, (unsigned)(ms / 1000u), (unsigned)(ms % 1000u / 10u),
-                         (unsigned)info.size, st == STORE_OK ? "ok" : "DAMAGED");
+            console_line("%-5s %3u  %3u.%02u s  %7u bytes  %-7s  %s", clip_category_names[c], id, (unsigned)(ms / 1000u),
+                         (unsigned)(ms % 1000u / 10u), (unsigned)info.size, st == STORE_OK ? "ok" : "DAMAGED", h.label);
             count++;
             if (st != STORE_OK) bad++;
         }
@@ -206,8 +213,8 @@ static void cmd_rm(int argc, char **argv)
 {
     uint32_t id;
     if (!need_fs()) return;
-    if (argc != 3 || strlen(argv[1]) != 1 || !parse_number(argv[2], 65535, &id)) { error("usage: rm A 4"); return; }
-    const char c = argv[1][0] >= 'a' ? (char)(argv[1][0] - 32) : argv[1][0];
+    const int c = argc == 3 ? shell_category(argv[1]) : -1;
+    if (c < 0 || !parse_number(argv[2], 65535, &id)) { error("usage: rm area|zone|alarm NUMBER"); return; }
     storage_lock(UINT32_MAX);
     const store_status_t st = clip_remove(&store, (uint8_t)c, (uint16_t)id);
     storage_unlock();
@@ -335,17 +342,16 @@ static lfs_ssize_t read_at(const char *path, uint32_t offset, void *buf, uint32_
 
 static void cmd_info(int argc, char **argv)
 {
-    char path[PATH_SIZE], clip[32];
+    char path[PATH_SIZE], clip[CLIP_PATH_SIZE + 1] = "/";
     clip_header_t h;
     uint32_t size = 0, id;
     if (!need_fs()) return;
     const char *arg = argc == 2 ? argv[1] : NULL;
-    if (argc == 3 && strlen(argv[1]) == 1 && parse_number(argv[2], 65535, &id)) {        /* info A 1 */
-        const char c = argv[1][0] >= 'a' ? (char)(argv[1][0] - 32) : argv[1][0];
-        snprintf(clip, sizeof clip, "/audio/%c/%03u.ima", c, (unsigned)id);
+    if (argc == 3 && shell_category(argv[1]) >= 0 && parse_number(argv[2], 65535, &id)) {        /* info zone 1 */
+        (void)clip_path(clip + 1, (uint8_t)shell_category(argv[1]), (uint16_t)id);
         arg = clip;
     }
-    if (!arg || !resolve(path, arg)) { error("usage: info FILE | info A 1"); return; }
+    if (!arg || !resolve(path, arg)) { error("usage: info FILE | info area|zone|alarm NUMBER"); return; }
     const lfs_ssize_t n = read_at(path, 0, &h, sizeof h, &size);
     if (n < 0) { error(lfs_error(n)); return; }
     console_line("%s, %u bytes", path, (unsigned)size);
@@ -354,6 +360,8 @@ static void cmd_info(int argc, char **argv)
         ok();
         return;
     }
+    h.label[CLIP_LABEL_SIZE - 1] = 0;
+    console_line("\"%s\"", h.label);
     console_line("version %u, codec %s, %u frames = %u.%02u s", h.version,
                  h.codec_id == CODEC_IMA_ADPCM ? "IMA ADPCM" : h.codec_id == CODEC_PCM16 ? "PCM" : "unknown",
                  (unsigned)h.frame_count, (unsigned)(h.frame_count / 50u), (unsigned)(h.frame_count % 50u * 2u));
@@ -418,17 +426,17 @@ static void cmd_help(int argc, char **argv);
 static void cmd_sim(int argc, char **argv) { sim_command(argc, argv); }
 
 static const struct { const char *name, *args, *help; void (*fn)(int, char **); } commands[] = {
-    { "call",    "A B C [number]", "call and play three clips, e.g. call 1 2 1", cmd_call },
+    { "call",    "AREA ZONE ALARM", "call and say three clips, e.g. call 1 2 1", cmd_call },
     { "hangup",  "",               "end the call", cmd_hangup },
     { "status",  "",               "what the device is doing", cmd_status },
     { "set",     "[name value]",   "repeats, lead-in, repeat-gap", cmd_set },
     { "list",    "",               "all voice clips, with a CRC check", cmd_list },
-    { "rm",      "A 4",            "delete a clip", cmd_rm },
+    { "rm",      "zone 4",            "delete a clip", cmd_rm },
     { "ls",      "[path]",         "list a folder", cmd_ls },
     { "cd",      "[folder]",       "change folder", cmd_cd },
     { "pwd",     "",               "current folder", cmd_pwd },
     { "tree",    "[folder]",       "walk the filesystem", cmd_tree },
-    { "info",    "FILE | A 1",     "show a clip's header", cmd_info },
+    { "info",    "FILE | zone 1",     "show a clip's header", cmd_info },
     { "hexdump", "FILE [off] [n]", "show raw file contents", cmd_hexdump },
     { "df",      "",               "space used", cmd_df },
     { "stats",   "",               "tasks, flash and heap", cmd_stats },
@@ -440,8 +448,115 @@ static void cmd_help(int argc, char **argv)
 {
     (void)argc; (void)argv;
     for (size_t i = 0; i < sizeof commands / sizeof *commands; i++)
-        console_line("  %-8s %-15s %s", commands[i].name, commands[i].args, commands[i].help);
+        console_line("  %-8s %-16s %s", commands[i].name, commands[i].args, commands[i].help);
     ok();
+}
+
+/* ---- tab completion ---- */
+
+static void offer(completion_t *c, const char *text, const char *shown, const char *note, char suffix)
+{
+    if (strncmp(text, c->word, strlen(c->word))) return;
+    if (c->count++ == 0) {
+        snprintf(c->common, sizeof c->common, "%s", text);
+    } else {
+        size_t n = 0;
+        while (c->common[n] && c->common[n] == text[n]) n++;
+        c->common[n] = 0;
+    }
+    c->suffix = suffix;
+    if (c->list && c->count <= 40) console_line("  %-18s %s", shown, note);
+    if (c->list && c->count == 41) console_line("  ...");
+}
+
+static void offer_words(completion_t *c, const char *const *words, size_t n)
+{
+    for (size_t i = 0; i < n; i++) offer(c, words[i], words[i], "", ' ');
+}
+
+/* The numbers of the stored clips, with what each one says. */
+static void offer_clips(completion_t *c, int category)
+{
+    static clip_reader_t r;
+    char path[16], number[8], label[CLIP_LABEL_SIZE] = "";
+    lfs_dir_t d;
+    struct lfs_info info;
+    if (category < 0 || !store.mounted) return;
+    snprintf(path, sizeof path, "/audio/%s", clip_category_names[category]);
+    if (dir_open(&d, path)) return;
+    while (dir_next(&d, &info) > 0) {
+        uint16_t id;
+        if (info.type != LFS_TYPE_REG || !parse_clip(info.name, &id)) continue;
+        if (c->list) {
+            storage_lock(UINT32_MAX);
+            const bool ok_ = clip_open(&store, &r, (uint8_t)category, id) == STORE_OK;
+            snprintf(label, sizeof label, "%s", ok_ ? r.hdr.label : "(damaged)");
+            clip_close(&store, &r);
+            storage_unlock();
+        }
+        snprintf(number, sizeof number, "%u", id);
+        offer(c, number, number, label, ' ');
+    }
+    dir_close(&d);
+}
+
+static void offer_paths(completion_t *c, bool folders_only)
+{
+    char folder[PATH_SIZE], path[PATH_SIZE], text[PATH_SIZE + CLIP_NAME_MAX + 2], shown[CLIP_NAME_MAX + 2];
+    lfs_dir_t d;
+    struct lfs_info info;
+    const char *slash = strrchr(c->word, '/');
+    const int n = slash ? (int)(slash - c->word) + 1 : 0;    /* keep the folder as it was typed */
+    if (!store.mounted || n >= (int)sizeof folder) return;
+    snprintf(folder, sizeof folder, "%.*s", n, c->word);
+    if (!resolve(path, n ? folder : ".") || dir_open(&d, path)) return;
+    while (dir_next(&d, &info) > 0) {
+        const bool is_dir = info.type == LFS_TYPE_DIR;
+        if (folders_only && !is_dir) continue;
+        snprintf(text, sizeof text, "%s%.*s", folder, (int)CLIP_NAME_MAX, info.name);
+        snprintf(shown, sizeof shown, "%.*s%s", (int)CLIP_NAME_MAX, info.name, is_dir ? "/" : "");
+        offer(c, text, shown, "", is_dir ? '/' : ' ');
+    }
+    dir_close(&d);
+}
+
+void shell_complete(const char *line, completion_t *c)
+{
+    static const char *const settings[] = { "repeats", "lead-in", "repeat-gap" };
+    static const char *const timings[] = { "typical", "worst", "off" };
+    static char copy[160];
+    char *argv[MAX_ARGS + 1], *save = NULL;
+    int argc = 0;
+
+    c->word = strrchr(line, ' ');
+    c->word = c->word ? c->word + 1 : line;
+    snprintf(copy, sizeof copy, "%.*s", (int)(c->word - line), line);            /* the words before it */
+    for (char *p = strtok_r(copy, " ", &save); p && argc <= MAX_ARGS; p = strtok_r(NULL, " ", &save)) argv[argc++] = p;
+
+    if (argc == 0) {
+        for (size_t i = 0; i < sizeof commands / sizeof *commands; i++)
+            offer(c, commands[i].name, commands[i].name, commands[i].help, ' ');
+        return;
+    }
+    const char *cmd = argv[0];
+    if (!strcmp(cmd, "call")) {
+        if (argc <= CLIP_CATEGORIES) offer_clips(c, argc - 1);
+    } else if (!strcmp(cmd, "cd") || !strcmp(cmd, "tree")) {
+        if (argc == 1) offer_paths(c, true);
+    } else if (!strcmp(cmd, "ls") || !strcmp(cmd, "hexdump")) {
+        if (argc == 1) offer_paths(c, false);
+    } else if (!strcmp(cmd, "rm") || !strcmp(cmd, "info")) {
+        if (argc == 1) offer_words(c, clip_category_names, CLIP_CATEGORIES);
+        if (argc == 1 && *cmd == 'i') offer_paths(c, false);
+        if (argc == 2) offer_clips(c, shell_category(argv[1]));
+    } else if (!strcmp(cmd, "set")) {
+        if (argc == 1) offer_words(c, settings, sizeof settings / sizeof *settings);
+    } else if (!strcmp(cmd, "sim")) {
+        if (argc == 1) offer_words(c, sim_names, sim_name_count);
+        else if (!strcmp(argv[1], "timing") && argc == 2) offer_words(c, timings, sizeof timings / sizeof *timings);
+        else if (!strcmp(argv[1], "corrupt") && argc == 2) offer_words(c, clip_category_names, CLIP_CATEGORIES);
+        else if (!strcmp(argv[1], "corrupt") && argc == 3) offer_clips(c, shell_category(argv[2]));
+    }
 }
 
 void shell_task(void *arg)

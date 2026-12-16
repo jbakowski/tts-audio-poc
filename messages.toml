@@ -1,0 +1,30 @@
+# What the device can say. "make tts" turns these texts into speech with ElevenLabs.
+# A call plays one area, one zone and one alarm, for example "call 1 2 1".
+# Write complete phrases, since each one is recorded on its own. Up to 47 bytes of each text are
+# shown in the simulator.
+
+[elevenlabs]
+voice_id = ""                           # required: run "make voices" and paste an ID here
+model_id = "eleven_multilingual_v2"     # or eleven_v4, the newer and more expressive one
+#language_code = "pl"                   # not supported by eleven_multilingual_v2
+seed = 1                                # same text and seed: (nearly) the same recording
+context = true                          # tell the voice what comes before and after each part
+
+[elevenlabs.voice_settings]             # leave out to use the voice's own settings
+stability = 0.7
+similarity_boost = 0.75
+
+[area]
+1 = "Building complex number four"
+2 = "North warehouse"
+3 = "Main office building"
+
+[zone]
+1 = "Main entrance"
+2 = "Server room, ground floor"
+3 = "Loading dock"
+
+[alarm]
+1 = "Burglary"
+2 = "Fire alarm"
+3 = "Evacuation. Leave the building now by the nearest emergency exit. Do not use the lifts. Wait at the assembly point until you are told that it is safe to return"

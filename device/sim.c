@@ -111,8 +111,8 @@ static void upload_task(void *arg)
     for (;;) {
         unsigned sent = 0, same = 0, failed = 0;
         xQueueReceive(uploads, dir, portMAX_DELAY);
-        for (uint8_t c = 'A'; c <= 'C' && !failed; c++) {
-            snprintf(path, sizeof path, "%s/audio/%c", dir, c);
+        for (uint8_t c = 0; c < CLIP_CATEGORIES && !failed; c++) {
+            snprintf(path, sizeof path, "%s/audio/%s", dir, clip_category_names[c]);
             DIR *d = opendir(path);              /* the only malloc in any task, so it cannot deadlock */
             if (!d) continue;
             for (struct dirent *e; !failed && (e = readdir(d)); ) {
@@ -120,7 +120,7 @@ static void upload_task(void *arg)
                 clip_header_t h;
                 const unsigned long id = strtoul(e->d_name, &end, 10);
                 if (end == e->d_name || strcmp(end, ".ima") || id > 65535) continue;
-                snprintf(path, sizeof path, "%s/audio/%c/%s", dir, c, e->d_name);
+                snprintf(path, sizeof path, "%s/audio/%s/%s", dir, clip_category_names[c], e->d_name);
                 const int fd = open(path, O_RDONLY | O_CLOEXEC);
                 if (fd < 0 || read(fd, &h, sizeof h) != (ssize_t)sizeof h) {
                     failed++;
@@ -128,8 +128,8 @@ static void upload_task(void *arg)
                     same++;
                 } else {
                     const store_status_t st = send_clip(fd, &h, c, (uint16_t)id);
-                    if (st == STORE_OK) { sent++; console_line("+UPLOAD: %c%lu stored", c, id); }
-                    else { failed++; console_line("+UPLOAD: %c%lu %s", c, id, st == STORE_FULL ? "does not fit" : "rejected"); }
+                    if (st == STORE_OK) { sent++; console_line("+UPLOAD: %s %lu stored, \"%s\"", clip_category_names[c], id, h.label); }
+                    else { failed++; console_line("+UPLOAD: %s %lu %s", clip_category_names[c], id, st == STORE_FULL ? "does not fit" : "rejected"); }
                 }
                 if (fd >= 0) close(fd);
             }
@@ -157,10 +157,10 @@ static void cmd_corrupt(int argc, char **argv)
     static clip_reader_t r;
     uint8_t probe[64];
     const unsigned long id = argc == 4 ? strtoul(argv[3], NULL, 10) : 0;
-    if (argc != 4 || strlen(argv[2]) != 1 || id > 65535) { error("usage: sim corrupt A 1"); return; }
-    const uint8_t c = (uint8_t)(argv[2][0] & ~32);
+    const int c = argc == 4 ? shell_category(argv[2]) : -1;
+    if (c < 0 || id > 65535) { error("usage: sim corrupt area|zone|alarm NUMBER"); return; }
     storage_lock(UINT32_MAX);
-    store_status_t st = store.mounted ? clip_open(&store, &r, c, (uint16_t)id) : STORE_NO_FS;
+    store_status_t st = store.mounted ? clip_open(&store, &r, (uint8_t)c, (uint16_t)id) : STORE_NO_FS;
     if (st == STORE_OK) {
         for (uint32_t skip = r.audio_bytes / 2; skip >= sizeof probe && st == STORE_OK; skip -= (uint32_t)sizeof probe)
             st = clip_read(&store, &r, probe, sizeof probe);
@@ -171,7 +171,7 @@ static void cmd_corrupt(int argc, char **argv)
     const uint8_t *at = st == STORE_OK ? memmem(flash, CLIP_PART_SIZE, probe, sizeof probe) : NULL;
     if (at) { flash_sim_mem[CLIP_PART_ADDR + (size_t)(at - flash)] ^= 1; done = true; }
     storage_unlock();
-    if (done) { console_line("flipped one bit in the audio of %c%lu", c, id); ok(); } else error("cannot read that clip");
+    if (done) { console_line("flipped one bit in the audio of %s %lu", clip_category_names[c], id); ok(); } else error("cannot read that clip");
 }
 
 static void cmd_save(const char *path)
@@ -190,6 +190,10 @@ static void cmd_save(const char *path)
     if (done == CLIP_PART_SIZE) ok(); else error("cannot write the file");
 }
 
+const char *const sim_names[] = { "flash-busy", "timing", "corrupt", "sync", "power-cut", "reboot", "save", "wait",
+                                  "exit", "help" };
+const size_t sim_name_count = sizeof sim_names / sizeof *sim_names;
+
 void sim_command(int argc, char **argv)
 {
     const char *sub = argc > 1 ? argv[1] : "help", *arg = argc > 2 ? argv[2] : NULL;
@@ -202,7 +206,8 @@ void sim_command(int argc, char **argv)
         ok();
     } else if (!strcmp(sub, "corrupt")) {
         cmd_corrupt(argc, argv);
-    } else if (!strcmp(sub, "sync") && arg) {
+    } else if (!strcmp(sub, "sync")) {
+        if (!arg) arg = "library";
         char dir[160];
         if (uploading) { error("an upload is running"); return; }
         if (!store.mounted) { error("littlefs is not mounted"); return; }
@@ -229,8 +234,8 @@ void sim_command(int argc, char **argv)
     } else if (!strcmp(sub, "help")) {
         console_line("  sim flash-busy MS            flash cannot be read for a while");
         console_line("  sim timing typical|worst|off flash speed");
-        console_line("  sim corrupt A 1              flip one bit in a clip");
-        console_line("  sim sync FOLDER              upload new or changed clips, in the background");
+        console_line("  sim corrupt zone 2           flip one bit in a clip");
+        console_line("  sim sync [FOLDER]            upload new or changed clips, in the background (library)");
         console_line("  sim power-cut [N]            cut the power now, or during flash write N from now");
         console_line("  sim reboot                   restart; the flash keeps its contents");
         console_line("  sim save FILE                write the littlefs partition to a file");

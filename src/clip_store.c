@@ -1,4 +1,5 @@
 #include "clip_store.h"
+#include <stdio.h>
 #include <string.h>
 #include "audio_codec.h"
 #include "crc32.h"
@@ -6,7 +7,6 @@
 
 #define HDR_SIZE  ((uint32_t)sizeof(clip_header_t))
 #define TMP_PATH  "new.tmp"
-#define PATH_MAX_LEN 24u
 
 static int bd_read(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, void *buf, lfs_size_t len)
 {
@@ -96,19 +96,12 @@ store_status_t clip_store_used_blocks(clip_store_t *s, uint32_t *used)
     return STORE_OK;
 }
 
-/* audio/A/001.ima */
-static bool make_path(char out[PATH_MAX_LEN], uint8_t category, uint16_t id)
+const char *const clip_category_names[CLIP_CATEGORIES] = { "area", "zone", "alarm" };
+
+bool clip_path(char out[CLIP_PATH_SIZE], uint8_t category, uint16_t id)
 {
-    static const char tail[] = ".ima";
-    char digits[5];
-    size_t n = 0, len;
-    if (category < 'A' || category > 'C') return false;
-    do { digits[n++] = (char)('0' + id % 10u); id = (uint16_t)(id / 10u); } while (id);
-    while (n < 3) digits[n++] = '0';
-    memcpy(out, "audio/?/", 8);
-    out[6] = (char)category;
-    for (len = 8; n; ) out[len++] = digits[--n];
-    memcpy(out + len, tail, sizeof tail);
+    if (category >= CLIP_CATEGORIES) return false;
+    snprintf(out, CLIP_PATH_SIZE, "audio/%s/%03u.ima", clip_category_names[category], id);
     return true;
 }
 
@@ -116,6 +109,7 @@ static bool header_ok(const clip_header_t *h)
 {
     const audio_codec_t *c = audio_codec_get(h->codec_id);
     return h->magic == CLIP_MAGIC && h->version == CLIP_VERSION && c && h->frame_count &&
+           h->label[CLIP_LABEL_SIZE - 1] == 0 &&
            h->frame_count <= CLIP_PART_SIZE / c->frame_bytes;
 }
 
@@ -126,10 +120,10 @@ static uint32_t audio_size(const clip_header_t *h)
 
 store_status_t clip_open(clip_store_t *s, clip_reader_t *r, uint8_t category, uint16_t id)
 {
-    char path[PATH_MAX_LEN];
+    char path[CLIP_PATH_SIZE];
     if (!s->mounted) return STORE_NO_FS;
     if (r->is_open) return STORE_IN_USE;
-    if (!make_path(path, category, id)) return STORE_NOT_FOUND;
+    if (!clip_path(path, category, id)) return STORE_NOT_FOUND;
 
     memset(r, 0, sizeof *r);
     r->cfg.buffer = r->cache;
@@ -183,10 +177,10 @@ void clip_close(clip_store_t *s, clip_reader_t *r)
 
 store_status_t clip_put_begin(clip_store_t *s, uint8_t category, uint16_t id, const clip_header_t *h)
 {
-    char path[PATH_MAX_LEN];
+    char path[CLIP_PATH_SIZE];
     if (!s->mounted) return STORE_NO_FS;
     if (s->open_readers || s->putting) return STORE_IN_USE;
-    if (!make_path(path, category, id) || !header_ok(h)) return STORE_BAD;
+    if (!clip_path(path, category, id) || !header_ok(h)) return STORE_BAD;
 
     /* A leftover from an interrupted write is truncated here. */
     memset(&s->put_cfg, 0, sizeof s->put_cfg);
@@ -219,8 +213,7 @@ store_status_t clip_put_write(clip_store_t *s, const void *data, uint32_t len)
 
 store_status_t clip_put_commit(clip_store_t *s)
 {
-    static const char *const dirs[] = { "audio", "audio/?" };
-    char path[PATH_MAX_LEN], dir[8];
+    char path[CLIP_PATH_SIZE], dir[CLIP_PATH_SIZE];
     if (!s->putting) return STORE_ERROR;
     if (s->open_readers) return STORE_IN_USE;
     if (s->put_left || s->put_crc != s->put_hdr.crc32) { clip_put_abort(s); return STORE_BAD; }
@@ -228,13 +221,12 @@ store_status_t clip_put_commit(clip_store_t *s)
     int err = lfs_file_close(&s->lfs, &s->put_file);
     s->putting = false;
     for (size_t i = 0; err == 0 && i < 2; i++) {
-        strcpy(dir, dirs[i]);
-        if (i == 1) dir[6] = (char)s->put_category;
+        snprintf(dir, sizeof dir, i ? "audio/%s" : "audio", clip_category_names[s->put_category]);
         err = lfs_mkdir(&s->lfs, dir);
         if (err == LFS_ERR_EXIST) err = 0;
     }
     if (err == 0) {
-        (void)make_path(path, s->put_category, s->put_id);
+        (void)clip_path(path, s->put_category, s->put_id);
         err = lfs_rename(&s->lfs, TMP_PATH, path);   /* atomic, also over an existing clip */
     }
     if (err) (void)lfs_remove(&s->lfs, TMP_PATH);
@@ -251,9 +243,9 @@ void clip_put_abort(clip_store_t *s)
 
 store_status_t clip_remove(clip_store_t *s, uint8_t category, uint16_t id)
 {
-    char path[PATH_MAX_LEN];
+    char path[CLIP_PATH_SIZE];
     if (!s->mounted) return STORE_NO_FS;
     if (s->open_readers || s->putting) return STORE_IN_USE;
-    if (!make_path(path, category, id)) return STORE_NOT_FOUND;
+    if (!clip_path(path, category, id)) return STORE_NOT_FOUND;
     return from_lfs(lfs_remove(&s->lfs, path));
 }

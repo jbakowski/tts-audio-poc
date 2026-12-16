@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import pack
+from messages import CATEGORIES
 
 DEVICE = ROOT / os.environ.get("GSM_DEVICE", "gsm_device")
 tmp_dir = tempfile.TemporaryDirectory()
@@ -121,7 +122,7 @@ PCM = {}
 
 def message(ids, repeats=1, lead_in=1000):
     """What the phone must hear, sample by sample. Unknown clips are skipped."""
-    clips = [PCM[k] for k in zip("ABC", ids) if k in PCM]
+    clips = [PCM[k] for k in zip(CATEGORIES, ids) if k in PCM]
     once = silence(200).join(clips)
     return silence(lead_in) + silence(1500).join([once] * repeats)
 
@@ -141,20 +142,20 @@ def test_filesystem():
     for name, size in files.items():
         check(re.search(rf"{name.split('/')[1]} +{size}\n", tree), f"{name} missing from tree", tree)
     check(f"4 folders, {len(files)} files" in tree, "tree totals", tree)
-    check(d.cmd("list").count(" ok\n") == len(files), "list")
-    d.cmd("cd audio/../audio/./C")
-    check("/audio/C\n" in d.cmd("pwd"), "cd and pwd")
-    check(d.cmd("ls").split() == [w for f in sorted((LIB / "audio/C").iterdir()) for w in (str(f.stat().st_size), f.name)], "ls")
+    check(len(re.findall(r" bytes  ok  +\S", d.cmd("list"))) == len(files), "list")
+    d.cmd("cd audio/../audio/./alarm")
+    check("/audio/alarm\n" in d.cmd("pwd"), "cd and pwd")
+    check(d.cmd("ls").split() == [w for f in sorted((LIB / "audio/alarm").iterdir()) for w in (str(f.stat().st_size), f.name)], "ls")
     d.cmd("cd ../../../..")
     check(d.cmd("pwd") == "/\n", "cd stops at the root")
-    check(d.cmd("info A 1").split("\n", 1)[1] == d.cmd("info /audio/A/001.ima").split("\n", 1)[1], "info by number and by path")
-    dump = d.cmd("hexdump /audio/A/001.ima 16 4096")
+    check(d.cmd("info area 1").split("\n", 1)[1] == d.cmd("info /audio/area/001.ima").split("\n", 1)[1], "info by number and by path")
+    dump = d.cmd("hexdump /audio/area/001.ima 64 4096")
     data = bytes.fromhex("".join(l[10:57].replace(" ", "") for l in dump.splitlines()))
-    check(data == (LIB / "audio/A/001.ima").read_bytes()[16:16 + 4096], "hexdump")
+    check(data == (LIB / "audio/area/001.ima").read_bytes()[64:64 + 4096], "hexdump")
     d.cmd("ls /nope", "ERROR: no such")
-    d.cmd("cd /audio/A/001.ima", "ERROR: not a folder")
+    d.cmd("cd /audio/area/001.ima", "ERROR: not a folder")
     d.cmd("hexdump /audio", "ERROR: that is a folder")
-    d.cmd("call 1 2 1", "ERROR: the module is not ready")
+    d.cmd("call 1 2 3", "ERROR: the module is not ready")
     d.stop()
 
 
@@ -171,14 +172,16 @@ def test_bad_input():
     d.cmd("x" * 500, "ERROR: line too long")
     d.cmd("ls " + "a/" * 55, "ERROR")
     d.cmd("hangup", "ERROR: no call")
-    d.cmd("rm A", "ERROR")
-    d.cmd("rm Z 1", "ERROR")
+    d.cmd("rm zone", "ERROR")
+    d.cmd("rm door 1", "ERROR: usage")
+    d.cmd("rm a 1", "ERROR: usage")                         # area or alarm?
+    d.cmd("info z 1")
     rnd = random.Random(3)
     d.write(bytes(b for b in (rnd.randrange(256) for _ in range(5000)) if b not in (3, 4, 21)) + b"\n\n")
-    d.write("info A 1\n")
+    d.write("info area 1\n")
     d.wait(r"^gap after 200 ms")                            # everything before this was answered too
     d.wait(r"^OK$")
-    check("8 clips, 0 damaged" in d.cmd("list"), "still alive after random bytes")
+    check("9 clips, 0 damaged" in d.cmd("list"), "still alive after random bytes")
     d.stop()
 
 
@@ -189,13 +192,13 @@ def test_combinations():
     d.wait(r"\[module\] ready")
     d.cmd("set repeats 1")
     rnd = random.Random(1)
-    short = [i for (c, i) in PCM if c == "C" and len(PCM[c, i]) < 5 * 32000]
+    short = [i for (c, i) in PCM if c == "alarm" and len(PCM[c, i]) < 5 * 32000]
     for n in range(14):
         ids = (rnd.choice([1, 2, 3]), rnd.choice([1, 2, 3, 9]), rnd.choice(short))
         d.cmd("call {} {} {}".format(*ids))
         d.wait(r"^\+CALL: playing")
         d.cmd("call 1 1 1", "ERROR: a call is in progress")
-        for c in rnd.sample(["list", "tree", "df", "hexdump /audio/C/001.ima 0 4096", "stats", "status", "help"], 4):
+        for c in rnd.sample(["list", "tree", "df", "hexdump /audio/alarm/003.ima 0 4096", "stats", "status", "help"], 4):
             d.cmd(c)
         d.wait(r"^\+CALL: ended, finished")
         check(len(ph.recordings()) == n + 1, "one recording per call")
@@ -210,8 +213,8 @@ def clock(name, percent):
     ph = Phone(name, "--auto-answer", 0.3, "--clock-percent", percent)
     d = Device(ph, IMAGE)
     d.wait(r"\[module\] ready")
-    d.call((1, 2, 1), timeout=90)
-    heard_exactly(ph, (1, 2, 1), repeats=2)
+    d.call((1, 2, 3), timeout=90)
+    heard_exactly(ph, (1, 2, 3), repeats=2)
     check("gaps 0, lost bytes 0" in (ph.dir / "phone.log").read_text(), "no gaps at the module")
     d.stop()
     ph.stop()
@@ -259,11 +262,11 @@ def hangups(name, phone_args, delays, from_device):
 
 
 def test_hangup_by_device():
-    hangups("hang1", ["--auto-answer", 0.1], [*range(0, 260, 8), 1000, 3000, 3500, 3700, 3800, 3900, 4000, 4100], True)
+    hangups("hang1", ["--auto-answer", 0.1], [*range(0, 260, 8), 1000, 3000, *range(4000, 4900, 75)], True)
 
 
 def test_hangup_by_phone():
-    hangups("hang2", ["--auto-answer", 0.1], [1, 5, 20, 40, 80, 500, 3500, 3700, 3900], False)
+    hangups("hang2", ["--auto-answer", 0.1], [1, 5, 20, 40, 80, 500, *range(3900, 4600, 100)], False)
 
 
 def test_not_answered():
@@ -285,12 +288,12 @@ def test_module_lost():
     ph = Phone("lost", "--auto-answer", 0.1)
     d = Device(ph, IMAGE)
     d.wait(r"\[module\] ready")
-    d.cmd("call 1 2 1")
+    d.cmd("call 1 2 3")
     d.wait(r"^\+CALL: playing")
     time.sleep(0.5)
     ph.stop()
     d.wait(r"^\+CALL: ended, module disconnected")
-    d.cmd("call 1 2 1", "ERROR: the module is not ready")
+    d.cmd("call 1 2 3", "ERROR: the module is not ready")
     ph.start("--auto-answer", 0.1)
     d.wait(r"\[module\] ready")
     d.cmd("set repeats 1")
@@ -329,12 +332,12 @@ def test_flash_busy():
 
 
 def changed_library(name):
-    """A library where B3 holds other audio and B4 is new."""
+    """A library where zone 3 holds other audio and zone 4 is new."""
     out = T / name
     for f in (LIB / "audio").glob("*/*.ima"):
         (out / "audio" / f.parent.name).mkdir(parents=True, exist_ok=True)
         (out / "audio" / f.parent.name / f.name).write_bytes(f.read_bytes())
-    for target, source in (("B/003", "A/002"), ("B/004", "C/002")):
+    for target, source in (("zone/003", "area/002"), ("zone/004", "alarm/002")):
         (out / f"audio/{target}.ima").write_bytes((LIB / f"audio/{source}.ima").read_bytes())
     return out
 
@@ -344,8 +347,8 @@ def test_damage_and_upload():
     d = Device(ph, IMAGE)
     d.wait(r"\[module\] ready")
     d.cmd("set repeats 1")
-    d.cmd("sim corrupt B 2")
-    check("8 clips, 1 damaged" in d.cmd("list"), "list finds the damage")
+    d.cmd("sim corrupt zone 2")
+    check("9 clips, 1 damaged" in d.cmd("list"), "list finds the damage")
     d.cmd("call 1 2 2")
     d.wait(r"^\+CALL: 1 clip\(s\) missing or damaged, skipped")
     d.wait(r"^\+CALL: ended, finished")
@@ -355,20 +358,20 @@ def test_damage_and_upload():
     d.cmd(f"sim sync {new}")
     d.cmd("call 1 1 2")
     d.wait(r"^\+UPLOAD: paused")
-    d.cmd("rm A 3", "ERROR: clips are in use")
+    d.cmd("rm area 3", "ERROR: clips are in use")
     d.wait(r"^\+CALL: ended, finished")
     heard_exactly(ph, (1, 1, 2))
-    d.wait(r"^\+UPLOAD: done, 3 sent, 6 unchanged, 0 failed", 30)
-    check("9 clips, 0 damaged" in d.cmd("list"), "repaired and complete")
+    d.wait(r"^\+UPLOAD: done, 3 sent, 7 unchanged, 0 failed", 30)
+    check("10 clips, 0 damaged" in d.cmd("list"), "repaired and complete")
     d.cmd("call 1 4 2")
     d.wait(r"^\+CALL: ended, finished")
-    want = silence(1000) + silence(200).join([PCM["A", 1], PCM["C", 2], PCM["C", 2]])
+    want = silence(1000) + silence(200).join([PCM["area", 1], PCM["alarm", 2], PCM["alarm", 2]])
     check(ph.heard()[:len(want)] == want, "the new clip plays")
-    d.cmd("rm B 4")
+    d.cmd("rm zone 4")
     d.cmd(f"sim save {T / 'saved.lfs'}")
     subprocess.run([sys.executable, "-m", "littlefs", "extract", str(T / "saved.lfs"), str(T / "saved"), "--block-size", "4096",
                     "--name-max", "31"], check=True, stdout=subprocess.DEVNULL)
-    (new / "audio/B/004.ima").unlink()
+    (new / "audio/zone/004.ima").unlink()
     files = lambda root: {f.relative_to(root): f.read_bytes() for f in root.rglob("*.ima")}
     check(files(T / "saved") == files(new), "a saved partition opens with littlefs-python")
     d.stop()
@@ -379,19 +382,19 @@ def test_power_cuts():
     d = Device(None, IMAGE, "--timing", "off")
     new = changed_library("cuts")
     for n in [*range(0, 60, 4), 80, 100, 120]:
-        d.cmd("rm B 4", "")                                 # make work for the next upload
-        d.cmd("sim corrupt B 3", "")
+        d.cmd("rm zone 4", "")                                 # make work for the next upload
+        d.cmd("sim corrupt zone 3", "")
         d.cmd(f"sim power-cut {n}")
         d.cmd(f"sim sync {new}")
         m = d.wait(r"^(\[boot\] restarted after a power cut|\+UPLOAD: done)", 30)
         if m[1].startswith("[boot]"):
             d.wait(r"^\[boot\] littlefs mounted")
         damaged = re.search(r"(\d+) clips, (\d+) damaged", d.cmd("list"))
-        check(int(damaged[1]) >= 8 and int(damaged[2]) <= 1, f"after a cut at write {n}", damaged[0])
+        check(int(damaged[1]) >= 9 and int(damaged[2]) <= 1, f"after a cut at write {n}", damaged[0])
         d.cmd("sim power-cut 100000")                       # disarm
         d.cmd(f"sim sync {new}")
         d.wait(r"^\+UPLOAD: done, \d+ sent, \d+ unchanged, 0 failed", 30)
-        check("9 clips, 0 damaged" in d.cmd("list"), f"upload completes after a cut at write {n}")
+        check("10 clips, 0 damaged" in d.cmd("list"), f"upload completes after a cut at write {n}")
     check(d.out.count("power lost during a flash write") >= 10, "the power really failed")
     d.stop()
 
@@ -400,15 +403,15 @@ def test_reboot_during_call():
     ph = Phone("reboot", "--auto-answer", 0.1)
     d = Device(ph, IMAGE)
     d.wait(r"\[module\] ready")
-    d.cmd("rm A 3")
+    d.cmd("rm area 3")
     for _ in range(3):
-        d.cmd("call 1 2 1")
+        d.cmd("call 1 2 3")
         d.wait(r"^\+CALL: playing")
         time.sleep(0.4)
         d.write("sim reboot\n")
         d.wait(r"^\[boot\] restarted")
         d.wait(r"^\[module\] ready")
-    check("7 clips, 0 damaged" in d.cmd("list"), "flash keeps its contents across a reboot")
+    check("8 clips, 0 damaged" in d.cmd("list"), "flash keeps its contents across a reboot")
     d.cmd("set repeats 1")
     d.call((2, 1, 2))
     heard_exactly(ph, (2, 1, 2))
@@ -476,6 +479,69 @@ def test_terminal():
     ph.stop()
 
 
+def test_tab_completion():
+    ph = Phone("tab", "--auto-answer", 0.1)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(str(DEVICE), [str(DEVICE), "--fs", str(IMAGE), *ph.ports])
+    screen = ""
+
+    def type_(keys, expect, timeout=10):
+        """Types, then waits for the text on screen after that moment."""
+        nonlocal screen
+        screen = ""
+        os.write(fd, keys.encode())
+        end = time.monotonic() + timeout
+        while expect not in screen:
+            check(time.monotonic() < end, f"{keys!r}: {expect!r} not on screen", repr(screen[-1500:]))
+            if select.select([fd], [], [], 0.05)[0]:
+                screen += os.read(fd, 65536).decode(errors="replace")
+
+    clear = lambda: type_("\x03", "gsm:/> ")
+    type_("", "[module] ready")
+    type_("he\t", "he")                                     # help or hexdump: lists both
+    type_("\t", "gsm:/> he")
+    check("show raw file contents" in screen and "this text" in screen, "commands with their help", screen)
+    type_("x\t", "dump ")
+    type_("/au\t", "dio/")
+    type_("z\t", "one/")
+    type_("002\t", ".ima ")
+    type_("0 16\r", "00000000  43 4c 49 50")
+    type_("\r", "gsm:/> ")
+    type_("cal\t", "l ")
+    type_("\t", "gsm:/> call ")                             # every area, with what it says
+    check(re.search(r"1 +Building complex number four\r\n +2 +North warehouse", screen), "areas by name", screen)
+    type_("1 \t", "gsm:/> call 1 ")
+    check(re.search(r"2 +Server room, ground floor", screen), "zones by name", screen)
+    type_("2\t", " ")
+    type_("\t", "gsm:/> call 1 2 ")
+    check("Burglary" in screen and "Fire alarm" in screen, "alarms by name", screen)
+    type_("2\r", "+CALL: \"Building complex number four. Server room, ground floor. Fire alarm\"")
+    type_("rm \t", "gsm:/> rm ")                            # during the call
+    check("area" in screen and "zone" in screen and "alarm" in screen, "categories", screen)
+    type_("al\t", "arm ")
+    clear()
+    type_("sim c\t", "orrupt ")
+    type_("z\t", "one ")
+    clear()
+    type_("cd audio/\t", "gsm:/> cd audio/")
+    type_("ar\t", "ea/")
+    type_("\t", "\a")                                       # only folders are offered
+    type_("\r", "gsm:/audio/area> ")
+    type_("info ../zo\t", "ne/")
+    clear_here = "gsm:/audio/area> "
+    type_("\x03", clear_here)
+    type_("xyz\t", "\a")
+    type_("\x03", clear_here)
+    type_("status\r", "dropouts 0 ms")
+    type_("hangup\r", "+CALL: ended")
+    type_("\r", clear_here)
+    os.write(fd, b"\x04")
+    check(os.waitpid(pid, 0)[1] == 0, "Ctrl-D exits")
+    os.close(fd)
+    ph.stop()
+
+
 def test_uart_pty():
     ph = Phone("uart", "--auto-answer", 0.1)
     p = subprocess.Popen([str(DEVICE), "--fs", str(IMAGE), "--uart", "pty", *ph.ports], stdout=subprocess.PIPE, text=True)
@@ -506,10 +572,10 @@ def test_uart_pty():
 
 
 if __name__ == "__main__":
-    r = subprocess.run([sys.executable, str(ROOT / "tools/pack.py"), str(ROOT / "clips"), str(LIB)], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, str(ROOT / "tools/pack.py"), str(ROOT / "samples"), str(LIB)], capture_output=True, text=True)
     check(r.returncode == 0, "packing the sample clips", r.stdout + r.stderr)
     for f in (LIB / "audio").glob("*/*.ima"):
-        PCM[f.parent.name, int(f.stem)] = decode(f.read_bytes()[16:])
+        PCM[f.parent.name, int(f.stem)] = decode(f.read_bytes()[64:])
     tests = {k[5:]: v for k, v in list(globals().items()) if k.startswith("test_")}
     if len(sys.argv) > 1:
         tests = {k: tests[k] for k in sys.argv[1:]}

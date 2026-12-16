@@ -63,6 +63,15 @@ static void maybe_start(void)
     if (state == ST_RINGING && answered && prepared) send("AT+CPCMREG=1", ST_STARTING);
 }
 
+static void say_labels(void)
+{
+    char text[PLAYER_CLIPS * (CLIP_LABEL_SIZE + 2)];
+    size_t n = 0;
+    for (size_t i = 0; i < PLAYER_CLIPS; i++)
+        if (call.labels[i][0]) n += (size_t)snprintf(text + n, sizeof text - n, "%s%s", n ? ". " : "", call.labels[i]);
+    if (n) console_line("+CALL: \"%s\"", text);
+}
+
 static void stop_audio_path(void)
 {
     audio_stream(false);
@@ -123,7 +132,8 @@ static void on_ok(bool ok)
         if (!ok) { reason = "module refused audio"; send("AT+CHUP", ST_HANGING_UP); }
         else if (want_end || remote_ended) stop_audio_path();
         else {
-            console_line("+CALL: playing A%u B%u C%u", call.ids[0], call.ids[1], call.ids[2]);
+            console_line("+CALL: playing area %u, zone %u, alarm %u", call.ids[0], call.ids[1], call.ids[2]);
+            say_labels();
             enter(ST_PLAYING, 0);
             audio_stream(true);
         }
@@ -180,6 +190,7 @@ static void call_task(void *arg)
         case EV_PREPARED:
             if (!active || e.call != number_of_call) break;
             prepared = true;
+            memcpy(call.labels, e.labels, sizeof call.labels);
             if (!store.mounted) console_line("+CALL: no clips available, using the fallback tone");
             else if (e.missing) console_line("+CALL: %u clip(s) missing or damaged, %s", (unsigned)e.missing,
                                              e.missing == PLAYER_CLIPS ? "using the fallback tone" : "skipped");

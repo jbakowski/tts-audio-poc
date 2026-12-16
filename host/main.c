@@ -1,7 +1,7 @@
 /* gsm_poc image  FLASH.img CLIPS.lfs                       program a littlefs image, as in production
  * gsm_poc sync   FLASH.img DIR                             send only new or changed clips from DIR
  * gsm_poc list   FLASH.img                                 show the clips on the device
- * gsm_poc play   FLASH.img A B C OUT.wav                   render the message to a file */
+ * gsm_poc play   FLASH.img AREA ZONE ALARM OUT.wav                   render the message to a file */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <stdio.h>
@@ -59,15 +59,15 @@ static int cmd_sync(const char *img, const char *dir)
     int sent = 0, same = 0;
     if (flash_sim_load(img)) return die("flash image is not 64 MB");
     if (clip_store_mount(&store) != STORE_OK) return die("partition does not mount; program an image first");
-    for (uint8_t c = 'A'; c <= 'C'; c++) {
+    for (uint8_t c = 0; c < CLIP_CATEGORIES; c++) {
         struct dirent **list;
-        snprintf(path, sizeof path, "%s/audio/%c", dir, c);
+        snprintf(path, sizeof path, "%s/audio/%s", dir, clip_category_names[c]);
         int count = scandir(path, &list, NULL, alphasort);
         for (int i = 0; i < count; i++) {
             clip_header_t h, dev;
             char *end;
             const unsigned long id = strtoul(list[i]->d_name, &end, 10);
-            snprintf(path, sizeof path, "%s/audio/%c/%s", dir, c, list[i]->d_name);
+            snprintf(path, sizeof path, "%s/audio/%s/%s", dir, clip_category_names[c], list[i]->d_name);
             free(list[i]);
             if (strcmp(end, ".ima") || id > 65535) continue;
             FILE *f = fopen(path, "rb");
@@ -79,7 +79,7 @@ static int cmd_sync(const char *img, const char *dir)
             if (st == STORE_OK) st = clip_put_commit(&store);
             fclose(f);
             if (st != STORE_OK) return die(st == STORE_FULL ? "partition is full" : "clip rejected");
-            printf("sent %c %lu\n", c, id);
+            printf("sent %s %lu\n", clip_category_names[c], id);
             sent++;
         }
         if (count >= 0) free(list);
@@ -94,11 +94,11 @@ static int cmd_list(const char *img)
     uint32_t used = 0;
     if (flash_sim_load(img)) return die("flash image is not 64 MB");
     if (clip_store_mount(&store) != STORE_OK) return die("partition does not mount");
-    for (uint8_t c = 'A'; c <= 'C'; c++)
+    for (uint8_t c = 0; c < CLIP_CATEGORIES; c++)
         for (uint32_t id = 0; id <= 999; id++) {
             clip_header_t h;
             if (on_device(c, (uint16_t)id, &h))
-                printf("%c %3u  %6.2f s  crc %08x\n", c, id, h.frame_count * 0.02, h.crc32);
+                printf("%-5s %3u  %6.2f s  crc %08x  %s\n", clip_category_names[c], id, h.frame_count * 0.02, h.crc32, h.label);
         }
     if (clip_store_used_blocks(&store, &used) != STORE_OK) return die("cannot read the partition");
     printf("%u of %u blocks used\n", used, CLIP_PART_SIZE / FLASH_SECTOR_SIZE);
@@ -159,6 +159,6 @@ int main(int argc, char **argv)
     fprintf(stderr, "usage: gsm_poc image FLASH.img CLIPS.lfs\n"
                     "       gsm_poc sync FLASH.img DIR\n"
                     "       gsm_poc list FLASH.img\n"
-                    "       gsm_poc play FLASH.img A B C OUT.wav\n");
+                    "       gsm_poc play FLASH.img AREA ZONE ALARM OUT.wav\n");
     return 2;
 }

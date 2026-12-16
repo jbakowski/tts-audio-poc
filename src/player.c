@@ -60,7 +60,7 @@ void player_start(player_t *p, clip_store_t *store, const uint16_t ids[PLAYER_CL
 
     for (uint8_t i = 0; i < PLAYER_CLIPS; i++) {
         clip_reader_t *r = &p->clip[p->clip_count];
-        if (store && clip_open(store, r, (uint8_t)('A' + i), ids[i]) == STORE_OK) {
+        if (store && clip_open(store, r, i, ids[i]) == STORE_OK) {
             if (clip_check(store, r) == STORE_OK) { p->clip_count++; continue; }
             clip_close(store, r);                        /* a bad clip is skipped */
         }

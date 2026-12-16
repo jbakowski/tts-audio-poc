@@ -1,4 +1,4 @@
-/* Plays one A, one B and one C clip as a single message, through two buffers:
+/* Plays one area, one zone and one alarm clip as a single message, through two buffers:
  *   flash -> read-ahead (encoded) -> decode -> PCM ring -> USB
  * player_read_ahead() and player_decode() are the decoder task's work, player_pull() the USB
  * task's. Only read-ahead touches the clip store, so decoding goes on while another task holds it. */
@@ -8,7 +8,7 @@
 #include "audio_codec.h"
 #include "clip_store.h"
 
-#define PLAYER_CLIPS        3u
+#define PLAYER_CLIPS        ((uint8_t)CLIP_CATEGORIES)
 #define READ_AHEAD_BYTES    4096u                        /* 0.5 s of ADPCM */
 #define FLASH_READ_BYTES    512u
 #define RING_FRAMES         10u                          /* 200 ms */

@@ -1,14 +1,22 @@
 # GSM voice message playback: simulator and POC
 
-A simulated device that stores voice clips in littlefs and calls you to play one A + B + C message. The device is one C
-process running FreeRTOS tasks, with a UART command line. The cellular module and the phone at the other end are a
+Texts become speech with ElevenLabs, the clips go into a littlefs image, and a simulated device calls you and plays a
+message made of three clips:
+
+| Part | Example |
+|---|---|
+| Area | "Building complex number four" |
+| Zone | "Main entrance" |
+| Alarm | "Burglary" |
+
+The device is one C process running FreeRTOS tasks, with a UART command line. The cellular module and the phone at the other end are a
 separate process, so you can answer, listen and hang up.
 
 Branches: `littlefs` is this version. `main` has the first POC, with a packed clip library and no simulator.
 
 ## Start
 
-Needs gcc, make, ffmpeg and Python 3 with numpy and littlefs-python. tmux is optional.
+Needs gcc, make, ffmpeg and Python 3.11 or newer with numpy and littlefs-python. tmux is optional.
 
     # Arch
     sudo pacman -S --needed base-devel ffmpeg tmux python-pip python-numpy
@@ -24,24 +32,45 @@ littlefs-python is not packaged by the distributions. `--break-system-packages` 
 installing next to system packages; with `--user` it goes to `~/.local`, and it has no dependencies of its own. A
 virtual environment works too.
 
-`make sim` builds everything, makes a littlefs image from `clips/` and opens the device and the phone side by side.
+`make sim` builds everything, makes a littlefs image and opens the device and the phone side by side.
 Without tmux, use two terminals: `tools/phone.py` and `./gsm_device --fs library.lfs`.
 
-    gsm:/> call 1 2 1          the phone rings: press a in its window to answer, d to decline, h to hang up
+    gsm:/> call 1 2 1          area 1, zone 2, alarm 1: the phone rings: press a in its window to answer, d to decline, h to hang up
     gsm:/> status              works during a call, like every other command
     gsm:/> hangup
 
 Calls play on your speakers through pacat, aplay or ffplay, whichever works, and are saved in `calls/`.
 
+Until you make your own clips, the simulator uses synthetic placeholders from `samples/`.
+
+## Your own messages
+
+**With ElevenLabs.** The texts and voice settings are in `messages.toml`.
+
+    read -rs ELEVENLABS_API_KEY && export ELEVENLABS_API_KEY    # paste the key, then Enter
+    make voices                 # copy an ID into messages.toml as voice_id
+    python3 tools/tts.py --dry-run    # what would be generated, and how many characters
+    make tts                    # writes clips/area_001.wav and so on, and the image
+    make sim
+
+Run `make tts` again after changing a text: only new and changed texts are generated, so nothing is paid for twice.
+`python3 tools/tts.py --force` generates everything again. Clips whose text is gone from `messages.toml` are deleted.
+
+**With your own recordings.** Put them in `clips/` as `zone_004_name.mp3`, in any format ffmpeg reads. They replace
+the generated clip with the same number and are never overwritten. Areas and zones can be 4 seconds long, alarms 20.
+
+**In a running simulator:** run `make tts` (or `make library.lfs` for your own recordings) in another terminal, then type
+`sim sync`. Only changed clips are uploaded. As soon as `clips/` has one clip, the placeholders are no longer used.
+
 ## UART commands
 
 | Command | Purpose |
 |---|---|
-| `call A B C [number]`, `hangup`, `status` | Calls |
+| `call AREA ZONE ALARM [number]`, `hangup`, `status` | Calls |
 | `set repeats N`, `set lead-in MS`, `set repeat-gap MS` | How messages are played |
-| `list`, `rm A 4` | Voice clips; `list` checks every CRC |
+| `list`, `rm area 4` | Voice clips; `list` checks every CRC |
 | `ls`, `cd`, `pwd`, `tree`, `df` | Walk the filesystem |
-| `info A 1`, `info FILE`, `hexdump FILE [offset] [length]` | Look inside files |
+| `info area 1`, `info FILE`, `hexdump FILE [offset] [length]` | Look inside files |
 | `stats` | Tasks, flash operations, heap |
 | `sim help` | Simulator-only tricks, below |
 
@@ -49,24 +78,23 @@ Calls play on your speakers through pacat, aplay or ffplay, whichever works, and
 |---|---|
 | `sim flash-busy 500` | Flash cannot be read for 500 ms, as during an erase |
 | `sim timing typical\|worst\|off` | Flash speed, from the MX25L51273G datasheet |
-| `sim corrupt B 2` | Flips one bit in a clip |
-| `sim sync FOLDER` | Uploads new or changed clips in the background, e.g. `sim sync library` |
+| `sim corrupt zone 2` | Flips one bit in a clip |
+| `sim sync [FOLDER]` | Uploads new or changed clips in the background, from `library` |
 | `sim power-cut [N]` | Cuts the power now, or during flash write N from now |
 | `sim reboot` | Restarts the program; only the flash keeps its contents |
 | `sim save FILE` | Saves the partition; open it with `littlefs-python extract` |
 
 Every command ends with `OK` or `ERROR: reason`. Lines starting with `+` or `[` come from other tasks at any time.
-There is history (arrow up), and Ctrl-D stops the simulator.
+Arrow up recalls earlier commands, and Ctrl-D stops the simulator.
+
+**Tab** completes commands, files and clip numbers. After `call` it lists the areas, then the zones, then the alarms,
+each with its text.
 
 **Use another terminal program:** `./gsm_device --fs library.lfs --uart pty` prints a port for `picocom`, or for your
 own scripts.
 
 **Run a script:** `printf 'sim wait\ncall 1 2 1\nsim wait\n' | ./gsm_device --fs library.lfs`, with
 `tools/phone.py --auto-answer 1` running.
-
-**Your own clips:** put them in `clips/` as `B_004_name.mp3` (any format ffmpeg reads), run
-`python3 tools/pack.py clips library`, then type `sim sync library` in the running device. The clips supplied are
-synthetic placeholders.
 
 ## How it is built
 
@@ -97,7 +125,9 @@ hook, which plays the part of the interrupts. `third_party/` has FreeRTOS V11.3.
 for byte. It covers random clip combinations with other commands running, hang-ups at many moments, a lost module, flash
 stalls, damaged clips, interrupted uploads, power cuts and reboots.
 
-`make clean` removes everything that can be built again. Your clips and the recordings in `calls/` stay.
+`tests/test_tts.py` goes from texts to a phone call with a local stand-in for the ElevenLabs API. It needs no key.
+
+`make clean` removes everything that can be built again. `clips/` and the recordings in `calls/` stay.
 
 ## Offline tool
 
@@ -110,7 +140,7 @@ bandwidth. Both use `gsm_poc`, which works on a flash image file.
     ./gsm_poc sync  flash.img library        # send only new or changed clips, compared by CRC
     ./gsm_poc list  flash.img                # clips on the device and space used
 
-`tools/pack.py` writes `library/audio/A/001.ima` and so on, and `library.lfs`, an image of that folder built with
+`tools/pack.py` writes `library/audio/area/001.ima` and so on, and `library.lfs`, an image of that folder built with
 `littlefs-python`. The image contains only the used blocks. littlefs erases the rest of the partition as it needs it.
 
 | Setting | Value |

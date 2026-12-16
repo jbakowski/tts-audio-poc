@@ -46,6 +46,17 @@ bool console_read(char *line, size_t size);      /* false at end of input */
 
 /* ---- shell.c ---- */
 void shell_task(void *arg);
+
+/* Tab completion. The shell offers candidates; the console compares them with the typed word. */
+typedef struct {
+    const char *word;                            /* what has been typed of the last word */
+    bool list;                                   /* print the matches */
+    unsigned count;
+    char common[96];                             /* the longest start all matches share */
+    char suffix;                                 /* typed after a single match: space or slash */
+} completion_t;
+void shell_complete(const char *line, completion_t *c);
+int shell_category(const char *word);             /* area, zone or alarm, or the start of one; -1 if not */
 extern char shell_cwd[];
 
 /* ---- storage.c: the clip store and its mutex ---- */
@@ -75,6 +86,7 @@ typedef struct {
     event_type_t type;
     uint32_t call;                               /* call number, for audio events */
     uint32_t missing;
+    char labels[PLAYER_CLIPS][CLIP_LABEL_SIZE];  /* EV_PREPARED: empty for a missing clip */
     uint16_t ids[PLAYER_CLIPS];
     char number[21];
     TaskHandle_t reply_to;
@@ -96,6 +108,8 @@ call_status_t call_status(void);
 /* ---- sim.c: things only a simulator can do ---- */
 void sim_init(void);
 void sim_command(int argc, char **argv);
+extern const char *const sim_names[];            /* for tab completion */
+extern const size_t sim_name_count;
 bool sim_set_timing(const char *name);
 void sim_reboot(const char *reason) __attribute__((noreturn));
 #endif

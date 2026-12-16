@@ -1,4 +1,4 @@
-/* UART console: echo, line editing, history, and output from other tasks that does not garble
+/* UART console: echo, line editing, tab completion, history, and output from other tasks that does not garble
  * a half-typed command. */
 #include "device.h"
 #include <stdarg.h>
@@ -65,6 +65,42 @@ static void recall(uint32_t index)
     edit_len = strlen(edit);
 }
 
+/* Only the shell task changes the line, so it may read it without the mutex. Looking up candidates
+ * reads the filesystem and must not hold the mutex. */
+static void complete(void)
+{
+    completion_t c = { .count = 0 };
+    shell_complete(edit, &c);
+    const size_t typed = c.count ? strlen(c.word) : 0, add = c.count ? strlen(c.common) - typed : 0;
+
+    if (c.count == 0) {
+        put("\a");
+    } else if (add || c.count == 1) {
+        char text[sizeof c.common + 1];
+        const int n = snprintf(text, sizeof text, "%s%c", c.common + typed, c.count == 1 ? c.suffix : 0);
+        const size_t len = c.count == 1 ? (size_t)n : add;
+        xSemaphoreTake(mutex, portMAX_DELAY);
+        if (edit_len + len <= LINE_MAX_LEN) {
+            memcpy(edit + edit_len, text, len);
+            edit_len += len;
+            edit[edit_len] = 0;
+            uart_write(text, len);
+        }
+        xSemaphoreGive(mutex);
+    } else {
+        xSemaphoreTake(mutex, portMAX_DELAY);
+        editing = false;                         /* print the list without redrawing the prompt each time */
+        put("\r\n");
+        xSemaphoreGive(mutex);
+        c = (completion_t){ .list = true };
+        shell_complete(edit, &c);
+        xSemaphoreTake(mutex, portMAX_DELAY);
+        editing = true;
+        draw_prompt();
+        xSemaphoreGive(mutex);
+    }
+}
+
 bool console_read(char *line, size_t size)
 {
     uint32_t pos = history_count;
@@ -83,6 +119,10 @@ bool console_read(char *line, size_t size)
         if (c == '\r' || c == '\n') {
             if (c == '\n' && edit_len == 0 && interactive) continue;     /* CR LF */
             break;
+        }
+        if (c == '\t') {
+            if (interactive) { complete(); continue; }
+            c = ' ';
         }
         xSemaphoreTake(mutex, portMAX_DELAY);
         if (c == 0x1b) {                                     /* arrow keys; other sequences are ignored */

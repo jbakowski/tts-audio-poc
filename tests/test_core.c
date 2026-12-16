@@ -23,7 +23,7 @@ static const clip_t *make_clip(uint32_t seed, uint32_t frames, uint8_t codec)
 {
     static clip_t c;
     uint32_t x = seed * 2654435761u + 1u;
-    c.hdr = (clip_header_t){ CLIP_MAGIC, CLIP_VERSION, codec, 200, frames, 0 };
+    c.hdr = (clip_header_t){ CLIP_MAGIC, CLIP_VERSION, codec, 200, frames, "test clip", 0 };
     c.len = frames * audio_codec_get(codec)->frame_bytes;
     for (uint32_t i = 0; i < c.len; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; c.data[i] = (uint8_t)x; }
     c.hdr.crc32 = crc32_update(crc32_update(0, &c.hdr, offsetof(clip_header_t, crc32)), c.data, c.len);
@@ -57,9 +57,9 @@ static void fresh_store(void)
 
 static void put_abc(uint32_t seed, uint32_t c_frames, uint8_t codec)
 {
-    CHECK(put('A', 1, make_clip(seed, 100, codec)) == STORE_OK);
-    CHECK(put('B', 1, make_clip(seed + 1, 100, codec)) == STORE_OK);
-    CHECK(put('C', 1, make_clip(seed + 2, c_frames, codec)) == STORE_OK);
+    CHECK(put(CLIP_AREA, 1, make_clip(seed, 100, codec)) == STORE_OK);
+    CHECK(put(CLIP_ZONE, 1, make_clip(seed + 1, 100, codec)) == STORE_OK);
+    CHECK(put(CLIP_ALARM, 1, make_clip(seed + 2, c_frames, codec)) == STORE_OK);
 }
 
 /* SPI time at 20 MHz, with 4 command and address bytes per read. */
@@ -75,7 +75,7 @@ static void test_never_formats(void)
     memset(flash_sim_mem + CLIP_PART_ADDR, 0x5A, CLIP_PART_SIZE);
     memset(&flash_sim_stats, 0, sizeof flash_sim_stats);
     CHECK(clip_store_mount(&store) == STORE_NO_FS);
-    CHECK(put('A', 1, make_clip(1, 10, CODEC_IMA_ADPCM)) == STORE_NO_FS);
+    CHECK(put(CLIP_AREA, 1, make_clip(1, 10, CODEC_IMA_ADPCM)) == STORE_NO_FS);
     CHECK(flash_sim_stats.erases == 0 && flash_sim_stats.programs == 0);
     /* The fallback tone plays and playback still ends. */
     uint8_t buf[FRAME_PCM_BYTES];
@@ -93,33 +93,33 @@ static void test_bad_uploads(void)
 {
     fresh_store();
     put_abc(10, 50, CODEC_IMA_ADPCM);
-    const uint32_t old = stored_crc('A', 1);
+    const uint32_t old = stored_crc(CLIP_AREA, 1);
     clip_t *c = (clip_t *)make_clip(20, 50, CODEC_IMA_ADPCM);
     CHECK(old != 0);
 
     c->data[7] ^= 1;                                          /* damaged on the way */
-    CHECK(put('A', 1, c) == STORE_BAD && stored_crc('A', 1) == old);
+    CHECK(put(CLIP_AREA, 1, c) == STORE_BAD && stored_crc(CLIP_AREA, 1) == old);
     c->data[7] ^= 1;
-    c->hdr.version = 2;
-    CHECK(put('A', 1, c) == STORE_BAD);
+    c->hdr.version = CLIP_VERSION + 1;
+    CHECK(put(CLIP_AREA, 1, c) == STORE_BAD);
     c->hdr.version = CLIP_VERSION;
     c->hdr.codec_id = 9;
-    CHECK(put('A', 1, c) == STORE_BAD);
+    CHECK(put(CLIP_AREA, 1, c) == STORE_BAD);
     c->hdr.codec_id = CODEC_IMA_ADPCM;
     c->hdr.frame_count = 0xFFFFFFFFu;
-    CHECK(put('A', 1, c) == STORE_BAD);
+    CHECK(put(CLIP_AREA, 1, c) == STORE_BAD);
     c->hdr.frame_count = 50;
-    CHECK(put('D', 1, c) == STORE_BAD);
+    CHECK(put(CLIP_CATEGORIES, 1, c) == STORE_BAD);
 
-    CHECK(clip_put_begin(&store, 'A', 1, &c->hdr) == STORE_OK);          /* too short */
+    CHECK(clip_put_begin(&store, CLIP_AREA, 1, &c->hdr) == STORE_OK);          /* too short */
     CHECK(clip_put_write(&store, c->data, 100) == STORE_OK && clip_put_commit(&store) == STORE_BAD);
-    CHECK(clip_put_begin(&store, 'A', 1, &c->hdr) == STORE_OK);          /* too long */
+    CHECK(clip_put_begin(&store, CLIP_AREA, 1, &c->hdr) == STORE_OK);          /* too long */
     CHECK(clip_put_write(&store, c->data, c->len + 1) == STORE_BAD);
-    CHECK(stored_crc('A', 1) == old);
-    CHECK(put('A', 1, c) == STORE_OK && stored_crc('A', 1) == c->hdr.crc32);
-    CHECK(put('A', 65535, c) == STORE_OK && stored_crc('A', 65535) == c->hdr.crc32);
-    CHECK(clip_remove(&store, 'A', 65535) == STORE_OK && stored_crc('A', 65535) == 0);
-    CHECK(clip_remove(&store, 'A', 65535) == STORE_NOT_FOUND);
+    CHECK(stored_crc(CLIP_AREA, 1) == old);
+    CHECK(put(CLIP_AREA, 1, c) == STORE_OK && stored_crc(CLIP_AREA, 1) == c->hdr.crc32);
+    CHECK(put(CLIP_AREA, 65535, c) == STORE_OK && stored_crc(CLIP_AREA, 65535) == c->hdr.crc32);
+    CHECK(clip_remove(&store, CLIP_AREA, 65535) == STORE_OK && stored_crc(CLIP_AREA, 65535) == 0);
+    CHECK(clip_remove(&store, CLIP_AREA, 65535) == STORE_NOT_FOUND);
 }
 
 /* littlefs does not notice a flipped bit in audio data. The clip's own CRC must. */
@@ -133,7 +133,7 @@ static void test_damaged_clip(void)
         if (!memcmp(flash_sim_mem + CLIP_PART_ADDR + i, b->data + 100, 64)) at = flash_sim_mem + CLIP_PART_ADDR + i;
     CHECK(at != NULL);
     *at ^= 1;
-    CHECK(clip_store_mount(&store) == STORE_OK && stored_crc('B', 1) == 0);
+    CHECK(clip_store_mount(&store) == STORE_OK && stored_crc(CLIP_ZONE, 1) == 0);
     player_start(&player, &store, ids, &one);
     CHECK(player.missing_clips == 1 && player.clip_count == 2);          /* A and C still play */
     player_stop(&player);
@@ -196,7 +196,7 @@ static void test_writes_during_playback(void)
     put_abc(50, 100, CODEC_IMA_ADPCM);
     const size_t len = expected_pcm(50, CODEC_IMA_ADPCM, 100, 1, want);
     const clip_t *c = make_clip(60, 200, CODEC_IMA_ADPCM);
-    CHECK(clip_put_begin(&store, 'A', 1, &c->hdr) == STORE_OK);
+    CHECK(clip_put_begin(&store, CLIP_AREA, 1, &c->hdr) == STORE_OK);
     CHECK(clip_put_write(&store, c->data, 10000) == STORE_OK);
 
     size_t n = 0;
@@ -205,9 +205,9 @@ static void test_writes_during_playback(void)
     memset(&flash_sim_stats, 0, sizeof flash_sim_stats);
     for (player_service(&player); !player_finished(&player); player_service(&player)) {
         CHECK(clip_put_write(&store, c->data + 10000, 1000) == STORE_IN_USE);
-        CHECK(clip_put_begin(&store, 'B', 1, &c->hdr) == STORE_IN_USE);
+        CHECK(clip_put_begin(&store, CLIP_ZONE, 1, &c->hdr) == STORE_IN_USE);
         CHECK(clip_put_commit(&store) == STORE_IN_USE);
-        CHECK(clip_remove(&store, 'C', 1) == STORE_IN_USE);
+        CHECK(clip_remove(&store, CLIP_ALARM, 1) == STORE_IN_USE);
         CHECK(clip_store_unmount(&store) == STORE_IN_USE);
         player_pull(&player, buf, sizeof buf);
         memcpy(got + n, buf, sizeof buf);
@@ -217,7 +217,7 @@ static void test_writes_during_playback(void)
     player_stop(&player);
     CHECK(n == len && memcmp(got, want, len) == 0);
     CHECK(clip_put_write(&store, c->data + 10000, c->len - 10000) == STORE_OK);
-    CHECK(clip_put_commit(&store) == STORE_OK && stored_crc('A', 1) == c->hdr.crc32);
+    CHECK(clip_put_commit(&store) == STORE_OK && stored_crc(CLIP_AREA, 1) == c->hdr.crc32);
 }
 
 /* After a failed read the littlefs cache cannot be trusted: stop, never play garbage. */
@@ -263,7 +263,7 @@ static long cut_everywhere(uint8_t category, const clip_t *c, uint32_t old)
         CHECK(clip_store_mount(&store) == STORE_OK);
         const uint32_t now = stored_crc(category, 1);
         CHECK(now == old || now == c->hdr.crc32);
-        for (uint8_t k = 'A'; k <= 'C'; k++) CHECK(stored_crc(k, 1) != 0);
+        for (uint8_t k = 0; k < CLIP_CATEGORIES; k++) CHECK(stored_crc(k, 1) != 0);
         if (!cut) { CHECK(st == STORE_OK && now == c->hdr.crc32); free(before); before = NULL; return n; }
         if (st == STORE_OK) CHECK(now == c->hdr.crc32);
         /* The interrupted upload can simply be repeated. */
@@ -275,7 +275,7 @@ static void test_power_cuts(void)
 {
     fresh_store();
     put_abc(80, 300, CODEC_IMA_ADPCM);
-    const long n = cut_everywhere('C', make_clip(90, 600, CODEC_IMA_ADPCM), stored_crc('C', 1));
+    const long n = cut_everywhere(CLIP_ALARM, make_clip(90, 600, CODEC_IMA_ADPCM), stored_crc(CLIP_ALARM, 1));
     printf("  power cut at each of %ld flash operations: always the old or the new clip\n", n);
 }
 
@@ -289,7 +289,7 @@ static void test_random_cuts(void)
     srand(1);
     for (uint32_t k = 0; k < ROUNDS; k++) {
         const uint32_t c = (uint32_t)rand() % 3, id = (uint32_t)rand() % N;
-        const uint8_t cat = (uint8_t)('A' + c);
+        const uint8_t cat = (uint8_t)c;
         const bool del = rand() % 4 == 0;
         uint32_t next = 0;
         if (rand() % 2) flash_sim_cut_power_after(rand() % 120);
@@ -308,7 +308,7 @@ static void test_random_cuts(void)
         model[c][id] = now;
         if (k % 50 == 0)
             for (uint32_t i = 0; i < 3 * N; i++)
-                CHECK(stored_crc((uint8_t)('A' + i / N), (uint16_t)(i % N)) == model[i / N][i % N]);
+                CHECK(stored_crc((uint8_t)(i / N), (uint16_t)(i % N)) == model[i / N][i % N]);
     }
     printf("  %d random changes with %ld power cuts: no clip lost or mixed up\n", ROUNDS, cuts);
 }
@@ -382,7 +382,7 @@ static void test_full_partition(void)
         n++;
         for (uint32_t c = 0; c < 3 && st == STORE_OK; c++) {
             const clip_t *clip = make_clip(5000 + 3 * n + c, c < 2 ? 100 : 750, CODEC_IMA_ADPCM);
-            st = clip_put_begin(&store, (uint8_t)('A' + c), (uint16_t)n, &clip->hdr);
+            st = clip_put_begin(&store, (uint8_t)c, (uint16_t)n, &clip->hdr);
             for (uint32_t off = 0; st == STORE_OK && off < clip->len; off += 1000) {
                 memset(&flash_sim_stats, 0, sizeof flash_sim_stats);
                 st = clip_put_write(&store, clip->data + off, clip->len - off < 1000 ? clip->len - off : 1000);
@@ -395,9 +395,9 @@ static void test_full_partition(void)
             CHECK(clip_store_mount(&store) == STORE_OK);
             memset(&flash_sim_stats, 0, sizeof flash_sim_stats);
             const clip_t *clip = make_clip(1, 2, CODEC_IMA_ADPCM);
-            CHECK(put('A', 999, clip) == STORE_OK);
+            CHECK(put(CLIP_AREA, 999, clip) == STORE_OK);
             printf("  first upload after a restart at 90 clips per category: %.0f ms of flash reads\n", read_ms());
-            CHECK(clip_remove(&store, 'A', 999) == STORE_OK);
+            CHECK(clip_remove(&store, CLIP_AREA, 999) == STORE_OK);
         }
     }
     CHECK(st == STORE_FULL);
@@ -409,20 +409,20 @@ static void test_full_partition(void)
 
     /* Full: a long replacement is refused and nothing is lost. */
     CHECK(clip_store_mount(&store) == STORE_OK);
-    const uint32_t old = stored_crc('C', 1);
-    CHECK(put('C', 1, make_clip(9000, 750, CODEC_IMA_ADPCM)) == STORE_FULL && stored_crc('C', 1) == old);
+    const uint32_t old = stored_crc(CLIP_ALARM, 1);
+    CHECK(put(CLIP_ALARM, 1, make_clip(9000, 750, CODEC_IMA_ADPCM)) == STORE_FULL && stored_crc(CLIP_ALARM, 1) == old);
     for (uint32_t i = 1; i <= n; i++)
         for (uint32_t c = 0; c < 3; c++)
-            CHECK(stored_crc((uint8_t)('A' + c), (uint16_t)i) ==
+            CHECK(stored_crc((uint8_t)c, (uint16_t)i) ==
                   make_clip(5000 + 3 * i + c, c < 2 ? 100 : 750, CODEC_IMA_ADPCM)->hdr.crc32);
 
     /* Room for one long clip is enough to replace any clip, over and over, also with power cuts. */
-    CHECK(clip_remove(&store, 'C', (uint16_t)n) == STORE_OK);
+    CHECK(clip_remove(&store, CLIP_ALARM, (uint16_t)n) == STORE_OK);
     for (uint32_t i = 0; i < 200; i++) {
         const clip_t *clip = make_clip(9100 + i, 750, CODEC_IMA_ADPCM);
-        CHECK(put('C', 1, clip) == STORE_OK && stored_crc('C', 1) == clip->hdr.crc32);
+        CHECK(put(CLIP_ALARM, 1, clip) == STORE_OK && stored_crc(CLIP_ALARM, 1) == clip->hdr.crc32);
     }
-    const long cuts = cut_everywhere('A', make_clip(9900, 100, CODEC_IMA_ADPCM), stored_crc('A', 1));
+    const long cuts = cut_everywhere(CLIP_AREA, make_clip(9900, 100, CODEC_IMA_ADPCM), stored_crc(CLIP_AREA, 1));
     printf("  nearly full: 200 replacements in a row, then a power cut at each of %ld operations\n", cuts);
 }
 

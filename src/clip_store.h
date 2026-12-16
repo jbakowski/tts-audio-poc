@@ -1,4 +1,4 @@
-/* Voice clips in a littlefs partition: audio/<category>/<id>.ima
+/* Voice clips in a littlefs partition: audio/area/001.ima, audio/zone/001.ima, audio/alarm/001.ima
  * One task at a time: with several tasks, guard these calls with a mutex. */
 #ifndef CLIP_STORE_H
 #define CLIP_STORE_H
@@ -15,7 +15,12 @@
 #define CLIP_NAME_MAX     31u                     /* must match tools/pack.py */
 
 #define CLIP_MAGIC        0x50494C43u             /* "CLIP" */
-#define CLIP_VERSION      1u
+#define CLIP_VERSION      2u
+#define CLIP_LABEL_SIZE   48u
+
+/* A message is one clip of each category, in this order. */
+typedef enum { CLIP_AREA, CLIP_ZONE, CLIP_ALARM, CLIP_CATEGORIES } clip_category_t;
+extern const char *const clip_category_names[CLIP_CATEGORIES];         /* "area", "zone", "alarm" */
 
 /* At the start of every clip file, little-endian. littlefs protects its metadata but not file
  * contents, so each clip carries its own CRC. */
@@ -25,9 +30,10 @@ typedef struct {
     uint8_t  codec_id;
     uint16_t gap_after_ms;
     uint32_t frame_count;                         /* 20 ms each */
+    char     label[CLIP_LABEL_SIZE];              /* what is said, UTF-8, always ends with a zero */
     uint32_t crc32;                               /* fields above, then the audio */
 } clip_header_t;
-_Static_assert(sizeof(clip_header_t) == 16, "clip header layout");
+_Static_assert(sizeof(clip_header_t) == 64, "clip header layout");
 _Static_assert(CLIP_LOOKAHEAD * 8u >= CLIP_PART_SIZE / 4096u, "lookahead covers the partition");
 
 /* A littlefs update must not change the on-disk format unnoticed: a firmware rollback
@@ -78,6 +84,9 @@ store_status_t clip_store_mount(clip_store_t *s);
 store_status_t clip_store_format(clip_store_t *s);
 store_status_t clip_store_unmount(clip_store_t *s);
 store_status_t clip_store_used_blocks(clip_store_t *s, uint32_t *used);
+
+#define CLIP_PATH_SIZE 24u
+bool clip_path(char out[CLIP_PATH_SIZE], uint8_t category, uint16_t id);
 
 /* Opens a clip and checks its header and size. A zeroed reader is a closed one. */
 store_status_t clip_open(clip_store_t *s, clip_reader_t *r, uint8_t category, uint16_t id);

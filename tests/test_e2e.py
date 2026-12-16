@@ -27,11 +27,11 @@ def wav(path):
 
 def clip_files(root):
     """Category, number and audio of every clip file the packer wrote."""
-    for f in sorted((root / "audio").glob("[ABC]/*.ima")):
+    for f in sorted((root / "audio").glob("*/*.ima")):
         data = f.read_bytes()
-        magic, ver, codec, gap, frames, crc = struct.unpack("<IBBHII", data[:16])
-        assert len(data) == 16 + frames * 160
-        yield f.parent.name, int(f.stem), data[16:]
+        magic, ver, codec, gap, frames, label, crc = struct.unpack("<IBBHI48sI", data[:64])
+        assert len(data) == 64 + frames * 160
+        yield f.parent.name, int(f.stem), data[64:]
 
 
 def ffmpeg_decode(data):
@@ -55,38 +55,38 @@ def speech_level(pcm):
 
 # 1. Converter, littlefs image and decoder
 lib, lfs_img, img = T / "library", T / "library.lfs", T / "flash.img"
-r = run(sys.executable, PACK, ROOT / "clips", lib)
+r = run(sys.executable, PACK, ROOT / "samples", lib)
 check(r.returncode == 0, "MP3, Opus, WAV and M4A files convert")
 img.write_bytes(os.urandom(64 << 20))                       # a used chip, not a blank one
 r = run(POC, "image", img, lfs_img)
 check(r.returncode == 0, "image built by littlefs-python mounts in the C library", r.stdout.strip())
 parts = {(c, i): ffmpeg_decode(d) for c, i, d in clip_files(lib) if len(d) < 60000}      # WAV block limit
-long_clip = next(d for c, i, d in clip_files(lib) if (c, i) == ("C", 1))
-run(POC, "play", img, 1, 1, 1, T / "long.wav")                                          # ends with C 1
+long_clip = next(d for c, i, d in clip_files(lib) if (c, i) == ("alarm", 3))
+run(POC, "play", img, 1, 1, 3, T / "long.wav")                                          # ends with alarm 3
 levels = [speech_level(p) for p in (*parts.values(), wav(T / "long.wav")[-4 * len(long_clip):])]
 check(max(levels) - min(levels) < 1.5, "clips are level-matched", f"{min(levels):.1f} to {max(levels):.1f} dBFS")
 
 sil = lambda ms: bytes(ms * 32)
-once = parts["A", 1] + sil(200) + parts["B", 3] + sil(200) + parts["C", 2]
+once = parts["area", 1] + sil(200) + parts["zone", 3] + sil(200) + parts["alarm", 2]
 expected = sil(1000) + once + sil(1500) + once
 run(POC, "play", img, 1, 3, 2, T / "short.wav")
 check(wav(T / "short.wav") == expected, "whole message matches ffmpeg's decoder bit for bit")
 
 # 2. Changing single clips, and reading the result back with the Python tool
 r = run(POC, "sync", img, lib)
-check("0 clip(s) sent, 8 unchanged" in r.stdout, "nothing is sent when nothing changed")
+check("0 clip(s) sent, 9 unchanged" in r.stdout, "nothing is sent when nothing changed")
 changed = T / "changed"
 changed.mkdir()
-for f in (ROOT / "clips").iterdir():
-    if f.name.startswith("B_003"):
-        (changed / "B_003_other.opus").write_bytes((ROOT / "clips/A_002_test-message.opus").read_bytes())
+for f in (ROOT / "samples").iterdir():
+    if f.name.startswith("zone_003"):
+        (changed / "zone_003_other.opus").write_bytes((ROOT / "samples/area_002_north-warehouse.opus").read_bytes())
     else:
         (changed / f.name).write_bytes(f.read_bytes())
 run(sys.executable, PACK, changed, T / "lib2")
 r = run(POC, "sync", img, T / "lib2")
-check("sent B 3" in r.stdout and "1 clip(s) sent, 7 unchanged" in r.stdout, "only the changed clip is sent")
+check("sent zone 3" in r.stdout and "1 clip(s) sent, 8 unchanged" in r.stdout, "only the changed clip is sent")
 run(POC, "play", img, 1, 3, 2, T / "new.wav")
-once2 = parts["A", 1] + sil(200) + parts["A", 2] + sil(200) + parts["C", 2]
+once2 = parts["area", 1] + sil(200) + parts["area", 2] + sil(200) + parts["alarm", 2]
 check(wav(T / "new.wav") == sil(1000) + once2 + sil(1500) + once2, "the new clip plays, the others are untouched")
 part = T / "partition.lfs"
 part.write_bytes(img.read_bytes()[1 << 20:16 << 20])
@@ -99,9 +99,9 @@ run(POC, "sync", img, lib)
 # 3. Files users will get wrong
 bad = T / "bad"
 bad.mkdir()
-(bad / "A_001_text.mp3").write_text("not audio")
-run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000", "-t", "2", bad / "A_002_silent.wav")
-run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=440:d=9", bad / "B_001_long.wav")
+(bad / "area_001_text.mp3").write_text("not audio")
+run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000", "-t", "2", bad / "area_002_silent.wav")
+run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=440:d=9", bad / "zone_001_long.wav")
 run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=440:d=1", bad / "hello.wav")
 r = run(sys.executable, PACK, bad, T / "bad-out")
 check(r.returncode != 0 and r.stdout.count("REJECTED") == 4 and not (T / "bad-out.lfs").exists(),

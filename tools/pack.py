@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Stand-in for the configuration app: turn ordinary audio files into clip files and a littlefs image.
 
-Clips are named <category>_<id>_<anything>.<ext>, e.g. B_002_building-two.mp3.
-Any format ffmpeg can read is accepted. OUTPUT/audio/<category>/<id>.ima are the clip files, and
-OUTPUT.lfs is a littlefs image of them for production or first-time programming.
+Source files are named area_001_anything.mp3, zone_002_anything.wav, alarm_003_anything.opus. Any format
+ffmpeg can read is accepted. OUTPUT/audio/area/001.ima and so on are the clip files, and OUTPUT.lfs is a
+littlefs image of them for production or first-time programming. The text shown in the simulator comes from
+messages.toml, or else from the file name.
 """
-import argparse, re, shutil, struct, subprocess, sys, zlib
+import argparse, shutil, struct, subprocess, sys, zlib
 from pathlib import Path
 import numpy as np
+import messages
 
 RATE, FRAME = 16000, 320
-LIMIT_S = {"A": 4.0, "B": 4.0, "C": 20.0}
+LABEL_SIZE = 48
 SPEECH_DBFS, PEAK_DBFS, GAP_MS = -20.0, -1.0, 200
 CODECS = {"pcm": 0, "ima": 1}
 # The partition, as in src/clip_store.h. Block size, name length and on-disk format must match.
@@ -74,8 +76,9 @@ def ima_encode(pcm):
     return bytes(out)
 
 
-def clip_file(data, codec, frames, gap_ms):
-    head = struct.pack("<IBBHI", 0x50494C43, 1, codec, gap_ms, frames)
+def clip_file(data, codec, frames, gap_ms, label):
+    text = label.encode()[:LABEL_SIZE - 1].decode(errors="ignore").encode()    # never cut a character in half
+    head = struct.pack(f"<IBBHI{LABEL_SIZE}s", 0x50494C43, 2, codec, gap_ms, frames, text)
     return head + struct.pack("<I", zlib.crc32(data, zlib.crc32(head))) + data
 
 
@@ -94,28 +97,38 @@ def main():
     ap.add_argument("clips", type=Path)
     ap.add_argument("output", type=Path)
     ap.add_argument("--codec", choices=CODECS, default="ima")
+    ap.add_argument("--messages", type=Path, default=Path("messages.toml"))
     ap.add_argument("--gap-ms", type=int, default=GAP_MS)
     a = ap.parse_args()
 
+    try:
+        texts = messages.load(a.messages)[0] if a.messages.exists() else {}
+    except messages.MessagesError as e:
+        sys.exit(str(e))
+    if not a.clips.is_dir():
+        sys.exit(f"no folder {a.clips}")
+
     files, seen, failed = {}, {}, 0
-    print(f"{'clip':34} {'level':>7} {'gain':>7} {'length':>8}")
+    print(f"from {a.clips}/")
+    print(f"{'clip':44} {'level':>7} {'gain':>7} {'length':>8}")
     for path in sorted(p for p in a.clips.iterdir() if p.is_file() and not p.name.startswith(".")):
         try:
-            m = re.match(r"([ABC])_(\d+)(?:_.*)?\.\w+$", path.name)
-            if not m or int(m[2]) > 65535:
-                raise ClipError("name must look like A_001_name.mp3")
-            key = (m[1], int(m[2]))
+            parsed = messages.parse_name(path.name)
+            if not parsed:
+                raise ClipError("name must look like area_001_name.mp3, zone_... or alarm_...")
+            key = parsed[:2]
             if key in seen:
                 raise ClipError(f"same category and number as {seen[key]}")
-            pcm, level, gain = prepare(load(path), LIMIT_S[key[0]])
+            pcm, level, gain = prepare(load(path), messages.LIMIT_S[key[0]])
             data = ima_encode(pcm) if a.codec == "ima" else pcm.astype("<i2").tobytes()
         except ClipError as e:
-            print(f"{path.name:34} REJECTED: {e}")
+            print(f"{path.name:44} REJECTED: {e}")
             failed += 1
             continue
         seen[key] = path.name
-        files[f"audio/{key[0]}/{key[1]:03}.ima"] = clip_file(data, CODECS[a.codec], len(pcm) // FRAME, a.gap_ms)
-        print(f"{path.name:34} {level:7.1f} {gain:+7.1f} {len(pcm) / RATE:6.2f} s")
+        files[f"audio/{key[0]}/{key[1]:03}.ima"] = clip_file(data, CODECS[a.codec], len(pcm) // FRAME, a.gap_ms,
+                                                             texts.get(key, parsed[2]))
+        print(f"{path.name:44} {level:7.1f} {gain:+7.1f} {len(pcm) / RATE:6.2f} s")
     if failed or not files:
         sys.exit(f"{failed} file(s) rejected, nothing written" if failed else "no clips found")
 

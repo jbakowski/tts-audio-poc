@@ -28,6 +28,7 @@ static void prepare(const cmd_t *c)
     player_service(&player);                     /* prefill while the phone still rings */
     storage_unlock();
     e.missing = player.missing_clips;
+    for (uint8_t i = 0; i < player.clip_count; i++) memcpy(e.labels[i], player.clip[i].hdr.label, CLIP_LABEL_SIZE);
     call_post(&e);
 }
 
