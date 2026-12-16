@@ -159,6 +159,33 @@ def test_filesystem():
     d.stop()
 
 
+def test_cat():
+    tree = T / "cat"
+    (tree / "audio/area").mkdir(parents=True)
+    (tree / "audio/area/001.ima").write_bytes((LIB / "audio/area/001.ima").read_bytes())
+    set_id = pack.write_manifest(tree)
+    text = "Wejście główne\r\n\n" + "zażółć gęślą jaźń " * 40 + "\nlast line, no newline"
+    (tree / "notes.txt").write_bytes(text.encode())
+    (tree / "empty").write_bytes(b"")
+    (tree / "late.bin").write_bytes(b"text first, " * 20 + b"\x1b[2Jthen not")
+    pack.build_image(tree, T / "cat.lfs")
+    d = Device(None, T / "cat.lfs")
+    d.cmd("sim wait")                                       # no start-up messages in between
+    out = d.cmd("cat notes.txt")
+    check("\ufffd" not in out and out.startswith("Wejście główne\n\nzażółć") and out.endswith("\nlast line, no newline\n"), "text", out)
+    check(out.replace("\n", "") == text.replace("\r", "").replace("\n", ""), "nothing lost in long lines", out)
+    check(d.cmd("cat empty") == "", "an empty file")
+    d.cmd("cat late.bin", "ERROR: not a text file")
+    check("\x1b" not in d.out, "no control characters reach the terminal")
+    out = d.cmd("cat audio/manifest.bin")
+    check(f"set {set_id:08x}, 1 clips" in out and re.search(r"^area +1 +14144 bytes  crc 6b4ce1ec$", out, re.M), "the manifest", out)
+    check('"Building complex number four"' in d.cmd("cat area 1"), "a clip")
+    d.cmd("cat audio", "ERROR: that is a folder")
+    d.cmd("cat nope", "ERROR: no such")
+    d.cmd("cat", "ERROR: usage")
+    d.stop()
+
+
 def test_bad_input():
     d = Device(None, IMAGE)
     d.cmd("frobnicate", "ERROR: unknown")

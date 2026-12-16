@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Look inside a littlefs image and check it, for example before it is combined with the application.
+"""Show a littlefs image as the device will see it and check it, before it is combined with the application.
 
 Takes an image from tools/pack.py, a partition saved with "sim save", or a dump of the whole 64 MB flash
 chip. Never changes the file. Ends with an error if anything in the image is wrong, so a build script can
 use it as a check.
 """
-import argparse, struct, sys, wave, zlib
+import argparse, re, signal, struct, sys, wave, zlib
 from pathlib import Path
 from littlefs import LittleFS, LittleFSError, UserContext
 import messages, pack
 
 FLASH_SIZE, PART_ADDR = 64 << 20, 1 << 20                       # as in src/flash_if.h and src/clip_store.h
 PART_SIZE = pack.BLOCK_SIZE * pack.BLOCK_COUNT
+MANIFEST = "/audio/manifest.bin"
 HEADER = struct.Struct(f"<IBBHI{pack.LABEL_SIZE}sI")
 FRAME_BYTES = {0: 2 * pack.FRAME, 1: pack.FRAME // 2}           # by codec
 
@@ -30,6 +31,15 @@ def mount(path):
         return fs
     except LittleFSError as e:
         sys.exit(f"{path}: littlefs does not mount ({e})")
+
+
+def read(fs, path):
+    with fs.open(path, "rb") as f:
+        return f.read()
+
+
+def clip_path(category, number):
+    return f"/audio/{category}/{number:03}.ima"
 
 
 def check_clip(data):
@@ -82,55 +92,67 @@ def main():
     ap.add_argument("image", type=Path, nargs="?", default=Path("library.lfs"))
     ap.add_argument("--wav", type=Path, metavar="FOLDER", help="also decode every clip to a WAV file")
     a = ap.parse_args()
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)               # quiet when piped into head
     if not a.image.is_file():
         sys.exit(f"no file {a.image}")
     fs = mount(a.image)
 
-    files = {}
-    for root, _, names in fs.walk("/"):
-        for name in names:
-            path = f"{root.rstrip('/')}/{name}"
-            with fs.open(path, "rb") as f:
-                files[path] = f.read()
     info, used = fs.fs_stat(), fs.used_block_count
     print(f"{a.image}: littlefs {info.disk_version >> 16}.{info.disk_version & 0xffff}, {used} of {info.block_count} blocks "
           f"of {info.block_size} bytes used ({100 * used / info.block_count:.0f}%)")
 
-    problems, manifest = [], None
-    data = files.pop("/audio/manifest.bin", None)
-    if data is None:
-        problems.append("there is no manifest")
-    else:
-        try:
-            manifest, number = read_manifest(data)
-            print(f"set {number:08x}, {len(manifest)} clips in the manifest")
-        except ValueError as e:
-            problems.append(f"manifest: {e}")
+    problems, manifest, number = [], None, None
+    try:
+        manifest, number = read_manifest(read(fs, MANIFEST))
+    except FileNotFoundError:
+        problems.append(f"{MANIFEST}: missing")
+    except ValueError as e:
+        problems.append(f"{MANIFEST}: {e}")
 
-    print(f"\n{'clip':10} {'length':>8} {'bytes':>7}  {'crc':8}  {'state':14} text")
-    seen = set()
-    for path, data in sorted(files.items(), key=lambda f: ([i for i, c in enumerate(messages.CATEGORIES) if f"/{c}/" in f[0]], f[0])):
-        parts = path.split("/")
-        if not (len(parts) == 4 and parts[1] == "audio" and parts[2] in messages.CATEGORIES and
-                parts[3].endswith(".ima") and parts[3][:-4].isdigit()):
-            print(f"{path}, {len(data)} bytes: not one of ours")
-            continue
-        key = parts[2], int(parts[3][:-4])
+    seen, totals = set(), {"folders": 0, "files": 0, "bytes": 0}
+
+    def describe(path, data):
+        """What stands behind a file name."""
+        if path == MANIFEST:
+            return f"set {number:08x}, {len(manifest)} clips" if manifest is not None else "NOT OK"
+        m = re.fullmatch(r"/audio/(\w+)/(\d+)\.ima", path)
+        if not m or m[1] not in messages.CATEGORIES or path != clip_path(m[1], int(m[2])):
+            return "not one of ours"
+        key = m[1], int(m[2])
         seen.add(key)
         problem, codec, frames, crc, label = check_clip(data)
         if not problem and manifest is not None and manifest.get(key) != (len(data), crc):
             problem = "other version" if key in manifest else "not in the set"
         if problem:
-            problems.append(f"{key[0]} {key[1]}: {problem}")
-        print(f"{key[0]:6} {key[1]:3} {frames / 50:6.2f} s {len(data):7}  {'-' if crc is None else f'{crc:08x}':8}  "
-              f"{problem or 'ok':14} {label}")
+            problems.append(f"{path}: {problem}")
         if a.wav and codec is not None:
             a.wav.mkdir(parents=True, exist_ok=True)
             with wave.open(str(a.wav / f"{key[0]}_{key[1]:03}.wav"), "wb") as w:
                 w.setnchannels(1); w.setsampwidth(2); w.setframerate(pack.RATE)
                 w.writeframes(decode(data[HEADER.size:], codec))
-    for key in sorted(set(manifest or ()) - seen, key=lambda k: (messages.CATEGORIES.index(k[0]), k[1])):
-        problems.append(f"{key[0]} {key[1]}: missing")
+        if codec is None:
+            return problem
+        return f"{problem or 'ok'}, {frames / 50:.2f} s, crc {crc:08x}, \"{label}\""
+
+    def tree(folder, depth):
+        for e in fs.scandir(folder or "/"):                     # the order in which the device lists them
+            path, indent = f"{folder}/{e.name}", "  " * depth
+            if e.type == 2:                                     # LFS_TYPE_DIR
+                totals["folders"] += 1
+                print(f"{indent}{e.name}/")
+                tree(path, depth + 1)
+            else:
+                data = read(fs, path)
+                totals["files"] += 1
+                totals["bytes"] += len(data)
+                print(f"{indent}{e.name:{28 - len(indent)}} {len(data):8}  {describe(path, data)}")
+
+    print("\n/")
+    tree("", 1)
+    print("{folders} folders, {files} files, {bytes} bytes".format(**totals))
+    for key in (manifest or {}):
+        if key not in seen:
+            problems.append(f"{clip_path(*key)}: missing")
 
     print()
     if problems:

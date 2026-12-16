@@ -72,7 +72,8 @@ the generated clip with the same number and are never overwritten. Areas and zon
 | `list`, `rm area 4` | Voice clips; `list` checks every CRC |
 | `verify`, `verify full` | Compares the clips with the manifest; `full` also reads all audio |
 | `ls`, `cd`, `pwd`, `tree`, `df` | Walk the filesystem |
-| `info area 1`, `info FILE`, `hexdump FILE [offset] [length]` | Look inside files |
+| `cat FILE`, `cat zone 1` | Reads a file: text, the manifest as a list, or a clip's text and header |
+| `info area 1`, `info FILE`, `hexdump FILE [offset] [length]` | Header only; raw bytes |
 | `stats` | Tasks, flash operations, heap |
 | `sim help` | Simulator-only tricks, below |
 
@@ -172,7 +173,7 @@ bandwidth. Both use `gsm_poc`, which works on a flash image file.
 
 **Look inside an image** before it is combined with the application:
 
-    make inspect                                   # library.lfs: every clip, CRCs, manifest, space used
+    make inspect                                   # library.lfs: the files as on the device, each one checked
     make inspect IMAGE=saved.lfs                   # a partition from "sim save", or a 64 MB flash dump
     python3 tools/inspect_fs.py --wav /tmp/clips   # and decode every clip to a WAV file
 

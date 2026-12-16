@@ -349,39 +349,113 @@ static lfs_ssize_t read_at(const char *path, uint32_t offset, void *buf, uint32_
     return n;
 }
 
+/* A path, or "zone 1" for a clip. */
+static bool file_argument(char path[PATH_SIZE], int argc, char **argv)
+{
+    char clip[CLIP_PATH_SIZE + 1] = "/";
+    uint32_t id;
+    if (argc == 2) return resolve(path, argv[1]);
+    const int c = argc == 3 ? shell_category(argv[1]) : -1;
+    if (c < 0 || !parse_number(argv[2], 65535, &id)) return false;
+    (void)clip_path(clip + 1, (uint8_t)c, (uint16_t)id);
+    return resolve(path, clip);
+}
+
+static void show_clip_header(clip_header_t *h)
+{
+    h->label[CLIP_LABEL_SIZE - 1] = 0;
+    console_line("\"%s\"", h->label);
+    console_line("version %u, codec %s, %u frames = %u.%02u s", h->version,
+                 h->codec_id == CODEC_IMA_ADPCM ? "IMA ADPCM" : h->codec_id == CODEC_PCM16 ? "PCM" : "unknown",
+                 (unsigned)h->frame_count, (unsigned)(h->frame_count / 50u), (unsigned)(h->frame_count % 50u * 2u));
+    console_line("gap after %u ms, crc %08x", h->gap_after_ms, (unsigned)h->crc32);
+}
+
+typedef union { uint32_t magic; clip_header_t clip; manifest_header_t manifest; } file_start_t;
+
+/* Reads the start of a file and shows it if it is one of ours. Returns false after an error. */
+static bool show_start(const char *path, file_start_t *f, uint32_t *size, bool *known)
+{
+    memset(f, 0, sizeof *f);
+    const lfs_ssize_t n = read_at(path, 0, f, sizeof *f, size);
+    if (n < 0) { error(lfs_error(n)); return false; }
+    console_line("%s, %u bytes", path, (unsigned)*size);
+    *known = true;
+    if (n >= (lfs_ssize_t)sizeof f->manifest && f->magic == MANIFEST_MAGIC)
+        console_line("manifest, version %u, set %08x, %u clips", f->manifest.version, (unsigned)f->manifest.crc32, f->manifest.count);
+    else if (n == (lfs_ssize_t)sizeof f->clip && f->magic == CLIP_MAGIC)
+        show_clip_header(&f->clip);
+    else
+        *known = false;
+    return true;
+}
+
 static void cmd_info(int argc, char **argv)
 {
-    char path[PATH_SIZE], clip[CLIP_PATH_SIZE + 1] = "/";
-    clip_header_t h;
-    uint32_t size = 0, id;
+    char path[PATH_SIZE];
+    file_start_t f;
+    uint32_t size = 0;
+    bool known;
     if (!need_fs()) return;
-    const char *arg = argc == 2 ? argv[1] : NULL;
-    if (argc == 3 && shell_category(argv[1]) >= 0 && parse_number(argv[2], 65535, &id)) {        /* info zone 1 */
-        (void)clip_path(clip + 1, (uint8_t)shell_category(argv[1]), (uint16_t)id);
-        arg = clip;
+    if (!file_argument(path, argc, argv)) { error("usage: info FILE | info area|zone|alarm NUMBER"); return; }
+    if (!show_start(path, &f, &size, &known)) return;
+    if (!known) console_line("not a voice clip");
+    ok();
+}
+
+/* Text is shown as it is. Any other byte would upset the terminal, so it is never sent. */
+static bool is_text(const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if ((uint8_t)s[i] == 127 || ((uint8_t)s[i] < 32 && s[i] != '\n' && s[i] != '\r' && s[i] != '\t')) return false;
+    return true;
+}
+
+static void cat_text(const char *path, uint32_t size)
+{
+    char buf[97];
+    size_t have = 0;                                         /* bytes read but not yet shown */
+    for (uint32_t at = 0; at < size || have; ) {
+        uint32_t ignored;
+        const lfs_ssize_t n = at < size ? read_at(path, at, buf + have, (uint32_t)(sizeof buf - have), &ignored) : 0;
+        if (n < 0) { error(lfs_error(n)); return; }
+        if (!is_text(buf + have, (size_t)n)) { error("not a text file, see hexdump"); return; }
+        at = n ? at + (uint32_t)n : size;
+        have += (size_t)n;
+
+        const char *end = memchr(buf, '\n', have);
+        size_t line = end ? (size_t)(end - buf) : have;
+        if (!end && at < size) {                             /* a long line: keep its last character for the next part */
+            do line--; while (line > 1 && ((uint8_t)buf[line] & 0xC0) == 0x80);
+        }
+        const size_t used = line + (end != NULL);
+        console_line("%.*s", (int)(line && buf[line - 1] == '\r' ? line - 1 : line), buf);
+        memmove(buf, buf + used, have - used);
+        have -= used;
     }
-    if (!arg || !resolve(path, arg)) { error("usage: info FILE | info area|zone|alarm NUMBER"); return; }
-    const lfs_ssize_t n = read_at(path, 0, &h, sizeof h, &size);
+    ok();
+}
+
+static void cmd_cat(int argc, char **argv)
+{
+    char path[PATH_SIZE];
+    file_start_t f;
+    uint32_t size = 0;
+    if (!need_fs()) return;
+    if (!file_argument(path, argc, argv)) { error("usage: cat FILE | cat area|zone|alarm NUMBER"); return; }
+    const lfs_ssize_t n = read_at(path, 0, &f, sizeof f, &size);
     if (n < 0) { error(lfs_error(n)); return; }
-    console_line("%s, %u bytes", path, (unsigned)size);
-    if (n >= (lfs_ssize_t)sizeof(manifest_header_t) && h.magic == MANIFEST_MAGIC) {
-        manifest_header_t m;
-        memcpy(&m, &h, sizeof m);
-        console_line("manifest, version %u, set %08x, %u clips", m.version, (unsigned)m.crc32, m.count);
-        ok();
-        return;
+    if (n < (lfs_ssize_t)sizeof f.manifest || (f.magic != MANIFEST_MAGIC && f.magic != CLIP_MAGIC)) { cat_text(path, size); return; }
+
+    bool known;
+    if (!show_start(path, &f, &size, &known)) return;
+    const uint16_t count = known && f.magic == MANIFEST_MAGIC ? f.manifest.count : 0;
+    for (uint16_t i = 0; i < count; i++) {
+        manifest_entry_t e;
+        if (read_at(path, (uint32_t)(sizeof(manifest_header_t) + i * sizeof e), &e, sizeof e, &size) != (lfs_ssize_t)sizeof e) break;
+        console_line("%-5s %3u  %7u bytes  crc %08x", e.category < CLIP_CATEGORIES ? clip_category_names[e.category] : "?", e.id,
+                     (unsigned)e.size, (unsigned)e.crc32);
     }
-    if (n != (lfs_ssize_t)sizeof h || h.magic != CLIP_MAGIC) {
-        console_line("not a voice clip");
-        ok();
-        return;
-    }
-    h.label[CLIP_LABEL_SIZE - 1] = 0;
-    console_line("\"%s\"", h.label);
-    console_line("version %u, codec %s, %u frames = %u.%02u s", h.version,
-                 h.codec_id == CODEC_IMA_ADPCM ? "IMA ADPCM" : h.codec_id == CODEC_PCM16 ? "PCM" : "unknown",
-                 (unsigned)h.frame_count, (unsigned)(h.frame_count / 50u), (unsigned)(h.frame_count % 50u * 2u));
-    console_line("gap after %u ms, crc %08x", h.gap_after_ms, (unsigned)h.crc32);
     ok();
 }
 
@@ -454,6 +528,7 @@ static const struct { const char *name, *args, *help; void (*fn)(int, char **); 
     { "pwd",     "",               "current folder", cmd_pwd },
     { "tree",    "[folder]",       "walk the filesystem", cmd_tree },
     { "info",    "FILE | zone 1",     "show a clip's header", cmd_info },
+    { "cat",     "FILE | zone 1",  "read a file: text, the manifest or a clip's header", cmd_cat },
     { "hexdump", "FILE [off] [n]", "show raw file contents", cmd_hexdump },
     { "df",      "",               "space used", cmd_df },
     { "stats",   "",               "tasks, flash and heap", cmd_stats },
@@ -562,9 +637,9 @@ void shell_complete(const char *line, completion_t *c)
         if (argc == 1) offer_paths(c, true);
     } else if (!strcmp(cmd, "ls") || !strcmp(cmd, "hexdump")) {
         if (argc == 1) offer_paths(c, false);
-    } else if (!strcmp(cmd, "rm") || !strcmp(cmd, "info")) {
+    } else if (!strcmp(cmd, "rm") || !strcmp(cmd, "info") || !strcmp(cmd, "cat")) {
         if (argc == 1) offer_words(c, clip_category_names, CLIP_CATEGORIES);
-        if (argc == 1 && *cmd == 'i') offer_paths(c, false);
+        if (argc == 1 && *cmd != 'r') offer_paths(c, false);
         if (argc == 2) offer_clips(c, shell_category(argv[1]));
     } else if (!strcmp(cmd, "verify")) {
         if (argc == 1) offer(c, "full", "full", "", ' ');

@@ -107,6 +107,9 @@ def inspect(image, *args):
 
 r = inspect(lfs_img, "--wav", T / "wavs")
 check(r.returncode == 0 and "Building complex number four" in r.stdout and "ok, 9 clips" in r.stdout, "a good image passes")
+names = lambda text: [line.split()[:2] for line in text.split("\n/\n")[1].splitlines() if line.startswith(" ")]
+tree = subprocess.run([ROOT / "gsm_device", "--fs", lfs_img, "--at", "/none"], input="sim wait\ntree\n", capture_output=True, text=True).stdout
+check([n[0] for n in names(r.stdout)] == [n[0] for n in names(tree)] and len(names(tree)) == 14, "it shows the same tree as the device")
 check(all(wav(T / f"wavs/{c}_{i:03}.wav") == pcm for (c, i), pcm in parts.items()), "its clips can be exported as WAV")
 check(inspect(img).returncode == 0 and inspect(part).returncode == 0, "flash dumps and saved partitions open too")
 good = lfs_img.read_bytes()
@@ -115,7 +118,7 @@ sample = (lib / "audio/alarm/003.ima").read_bytes()[20000:20064]
 at = good.index(sample)
 broken.write_bytes(good[:at] + bytes([good[at] ^ 1]) + good[at + 1:])
 r = inspect(broken)
-check(r.returncode == 1 and "alarm 3: DAMAGED" in r.stderr, "one wrong bit is found")
+check(r.returncode == 1 and "/audio/alarm/003.ima: DAMAGED" in r.stderr, "one wrong bit is found")
 tree = T / "wrong-set"
 for f in (lib / "audio").rglob("*.*"):
     (tree / f.relative_to(lib)).parent.mkdir(parents=True, exist_ok=True)
@@ -125,7 +128,7 @@ for f in (lib / "audio").rglob("*.*"):
 (tree / "audio/zone/001.ima").write_bytes((lib / "audio/zone/002.ima").read_bytes())
 run(sys.executable, "-m", "littlefs", "create", tree, broken, "--block-size", 4096, "--block-count", 3840, "--name-max", 31, "--compact", "--no-pad")
 r = inspect(broken)
-check(r.returncode == 1 and all(t in r.stderr for t in ("area 1: missing", "area 7: not in the set", "zone 1: other version")),
+check(r.returncode == 1 and all(t in r.stderr for t in ("area/001.ima: missing", "area/007.ima: not in the set", "zone/001.ima: other version")),
       "clips that do not match the manifest are named")
 broken.write_bytes(os.urandom(200000))
 r = inspect(broken)
