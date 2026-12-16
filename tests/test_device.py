@@ -640,6 +640,166 @@ def test_tab_completion():
     ph.stop()
 
 
+def conf(ph, **settings):
+    """A settings file for the simulated module, as for a real one."""
+    f = ph.dir / "module.conf"
+    f.write_text("".join(f"{k} = {v}\n" for k, v in {"at": ph.ports[1], "pcm": ph.ports[3], "log": ph.dir / "at.log", **settings}.items()))
+    f.chmod(0o600)
+    return Plain(f)
+
+
+class Plain:
+    """Device(...) takes the ports from here: none, they are in the settings file."""
+    def __init__(self, file):
+        self.ports = ["--module", str(file)]
+
+
+def wrong_pins(ph):
+    return (ph.dir / "phone.log").read_text().count("Wrong SIM PIN")
+
+
+def test_sim_pin():
+    # The right PIN in the settings: no questions asked, also after a reboot.
+    ph = Phone("pin-ok", "--auto-answer", 0.1, "--pin", "4821", "--search", 1.5)
+    c = conf(ph, pin=4821, number="+48123456789")
+    d = Device(c, IMAGE)
+    d.wait(r"^\[module\] entering the SIM PIN")
+    d.wait(r"^\[module\] searching for a network")
+    d.cmd("call 1 2 2", "ERROR: the module is not ready: searching for a network")
+    d.wait(r"^\[module\] network Simulated, LTE, signal -73 dBm")
+    d.wait(r"^\[module\] ready")
+    d.cmd("set repeats 1")
+    d.cmd("call 1 2 2")
+    d.wait(r"^\+CALL: ended, finished")
+    check("+CALL: dialling +48123456789" in d.out, "the number from the settings")
+    heard_exactly(ph, (1, 2, 2))
+    check("PIN tries left: 3" in d.cmd("module"), "tries")
+    d.cmd("at log on")
+    d.cmd("at +csq")
+    d.cmd("at AT+CPIN=4821", "ERROR: use 'pin 1234'")
+    d.cmd("call 1 2 2 112", "ERROR: bad phone number")
+    d.stop()
+    log = (ph.dir / "at.log").read_text()
+    check("AT+CPIN=****" in log and "AT+CREG?" in log and "PCM " in log and "4821" not in log + d.out, "the PIN is nowhere to be seen", log)
+    ph.stop()
+
+    # A wrong one costs exactly one try, however often the device starts.
+    ph = Phone("pin-wrong", "--pin", "1111")
+    c = conf(ph, pin=2222)
+    for start in range(3):
+        d = Device(c, IMAGE)
+        if start == 0:
+            d.wait(r"^\[module\] the SIM rejects the PIN, 2 tries left")
+        else:
+            d.wait(r"^\[module\] a wrong PIN was entered before, so the stored one is not sent by itself")
+        d.wait(r"^\[module\] the SIM needs its PIN, 2 tries left")
+        if start == 1:
+            d.write("sim reboot\n")
+            d.wait(r"^\[module\] the SIM needs its PIN, 2 tries left")
+            d.cmd("module restart")
+            d.wait(r"^\[module\] the SIM needs its PIN, 2 tries left")
+        if start < 2:
+            d.stop()
+        check(wrong_pins(ph) == 1, f"one wrong try after start {start + 1}", wrong_pins(ph))
+    # Typing: the last try needs a second thought.
+    d.cmd("pin 3333")
+    d.wait(r"^\[module\] the SIM needs its PIN, 1 tries left")
+    d.cmd("pin 4444", "ERROR: only one try is left")
+    check(wrong_pins(ph) == 2, "not sent")
+    d.cmd("pin 1111 force")
+    d.wait(r"^\[module\] ready")
+    d.cmd("pin 1111", "ERROR: the SIM is not waiting")
+    d.stop()
+    ph.stop()
+
+    # No tries left, no way to see them, and no SIM.
+    ph = Phone("pin-puk", "--pin", "1111", "--pin-tries", 0)
+    d = Device(conf(ph, pin=1111), IMAGE)
+    d.wait(r"^\[module\] the SIM is locked and needs its PUK")
+    d.cmd("pin 1111", "ERROR: the SIM is not waiting")
+    d.stop()
+    ph.stop()
+    ph = Phone("pin-unknown", "--pin", "1111", "--no-spic")
+    d = Device(conf(ph, pin=1111), IMAGE)
+    d.wait(r"^\[module\] cannot see how many PIN tries are left, so the stored PIN is not sent by itself")
+    d.cmd("pin 1111")
+    d.wait(r"^\[module\] ready")
+    check(wrong_pins(ph) == 0, "nothing wrong sent")
+    d.stop()
+    ph.stop()
+    ph = Phone("no-sim", "--no-sim")
+    d = Device(ph, IMAGE)
+    d.wait(r"^\[module\] no usable SIM \(\+CME ERROR: SIM not inserted\)", 30)
+    d.stop()
+    ph.stop()
+
+
+def test_module_settings():
+    ph = Phone("settings", "--auto-answer", 0.1, "--silent-pcm")
+    f = ph.dir / "module.conf"
+
+    def refused(text, why):
+        f.write_text(text)
+        r = subprocess.run([str(DEVICE), "--fs", str(IMAGE), "--module", str(f)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        check(r.returncode == 1 and why in r.stderr and "98765" not in r.stderr, f"{text!r} refused", r.stderr)
+
+    refused("pcm = /x\n", "need both 'at' and 'pcm'")
+    refused("at = /x\npcm = /y\npni = 98765\n", "line 3: not understood")
+    refused("at = /x\npcm = /y\npin 98765\n", "line 3: not understood")
+    refused("at = /x\npcm = /y\npin = 98765a\n", "4 to 8 digits")
+
+    # A module that sends no audio: paced by itself the call cannot go on, by the clock it can.
+    d = Device(conf(ph), IMAGE)
+    d.wait(r"^\[module\] ready")
+    d.cmd("set repeats 1")
+    d.cmd("call 1 2 2", "ERROR: give a phone number")
+    d.cmd("call 1 2 2 +48123456789")
+    d.wait(r"^\+CALL: ended, no audio from the module")
+    d.cmd("set pace timer")
+    d.cmd("call 1 2 2 +48123456789")
+    d.wait(r"^\+CALL: ended, finished")
+    want, got = message((1, 2, 2)), ph.heard()
+    check(len(want) * 0.97 < len(got) < len(want) * 1.2, "about the whole message is heard", f"{len(got)} of {len(want)}")
+    d.stop()
+    ph.stop()
+
+    # Firmware without audio over USB: said at the start, and the call ends cleanly.
+    ph = Phone("no-usb-audio", "--auto-answer", 0.1, "--no-usb-audio")
+    d = Device(conf(ph, audio_format=""), IMAGE)
+    d.wait(r"^\[module\] this firmware does not know AT\+CPCMREG")
+    d.wait(r"^\[module\] ready")
+    d.cmd("call 1 2 2 +48123456789")
+    d.wait(r"^\+CALL: ended, module refused audio")
+    d.stop()
+    r = subprocess.run([sys.executable, str(ROOT / "tools/module_check.py"), ph.ports[1], ph.ports[3]], capture_output=True, text=True)
+    check("AT+CPCMREG  NOT supported" in r.stdout, "module-check sees it too", r.stdout + r.stderr)
+    ph.stop()
+
+
+def test_module_check():
+    ph = Phone("check", "--pin", "1111")
+    usb = ph.dir / "usb"                                    # a USB tree with the simulated ports in it
+    for interface, port in (("1-2:1.2", ph.ports[1]), ("1-2:1.5", ph.ports[3])):
+        (usb / interface / "tty").mkdir(parents=True)
+        (usb / interface / "bInterfaceNumber").write_text(f"0{interface[-1]}\n")
+    (usb / "1-2").mkdir()
+    (usb / "1-2/idVendor").write_text("1e0e\n")
+    (usb / "1-2/idProduct").write_text("9011\n")
+    run = lambda *a: subprocess.run([sys.executable, str(ROOT / "tools/module_check.py"), *a], capture_output=True, text=True,
+                                    env={**os.environ, "MODULE_CHECK_SYSFS": str(usb)})
+    r = run()
+    check(r.returncode == 1 and "USB device 1e0e:9011" in r.stdout and "modprobe option" in r.stdout, "a module without driver", r.stdout)
+    r = run(ph.ports[1], ph.ports[3])
+    for text in (f"{ph.ports[1]}: answers AT commands", f"{ph.ports[3]}: does not answer", "A7602E-H", "SIMULATED",
+                 "SIM PIN; PIN tries left: 3", "AT+CPCMREG  supported: (0-1)", f"pcm = {ph.ports[3]}    <- candidate"):
+        check(text in r.stdout, f"{text!r} in the report", r.stdout + r.stderr)
+    check(wrong_pins(ph) == 0, "no PIN sent")
+    (usb / "1-2/idVendor").write_text("1234\n")
+    r = run()
+    check(r.returncode == 1 and "No SIMCom module found" in r.stderr, "no module")
+    ph.stop()
+
+
 def test_uart_pty():
     ph = Phone("uart", "--auto-answer", 0.1)
     p = subprocess.Popen([str(DEVICE), "--fs", str(IMAGE), "--uart", "pty", *ph.ports], stdout=subprocess.PIPE, text=True)

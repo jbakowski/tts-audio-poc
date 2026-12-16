@@ -157,7 +157,7 @@ bool console_read(char *line, size_t size)
     editing = false;
     if (interactive) put("\r\n");
     snprintf(line, size, "%s", edit);
-    if (edit_len && (history_count == 0 || strcmp(history[(history_count - 1) % HISTORY], edit)))
+    if (edit_len && strncmp(edit, "pin ", 4) && (history_count == 0 || strcmp(history[(history_count - 1) % HISTORY], edit)))
         strcpy(history[history_count++ % HISTORY], edit);
     xSemaphoreGive(mutex);
     if (too_long) {

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "flash_sim.h"
 
 #define PATH_SIZE 96u
@@ -119,15 +120,16 @@ static void cmd_call(int argc, char **argv)
         if (strlen(s) > 5 || !parse_number(digits, 65535, &v)) { error("clip numbers are 0 to 65535"); return; }
         e.ids[i] = (uint16_t)v;
     }
-    const char *number = argc == 5 ? argv[4] : "+48000000000";
+    const char *number = argc == 5 ? argv[4] : modem_config.number;
+    if (!number[0]) { error("give a phone number, or set 'number' in the module settings"); return; }
     const size_t len = strlen(number);
-    if (len < 3 || len > 20 || strspn(number + (*number == '+'), "0123456789") != len - (*number == '+')) {
-        error("bad phone number");
+    if (len < 6 || len > 20 || strspn(number + (*number == '+'), "0123456789") != len - (*number == '+')) {
+        error("bad phone number (short numbers, such as emergency numbers, are blocked)");
         return;
     }
     strcpy(e.number, number);
     switch (call_request(&e)) {
-    case REPLY_NO_MODULE: error("the module is not ready"); break;
+    case REPLY_NO_MODULE: console_line("ERROR: the module is not ready: %s", call_status().state); break;
     case REPLY_BUSY:      error("a call is in progress"); break;
     default:              ok(); break;
     }
@@ -162,10 +164,69 @@ static void cmd_set(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "repeats") && parse_number(argv[2], 10, &v) && v) audio_config.repeats = (uint8_t)v;
     else if (argc == 3 && !strcmp(argv[1], "lead-in") && parse_number(argv[2], 10000, &v)) audio_config.lead_in_ms = (uint16_t)v;
     else if (argc == 3 && !strcmp(argv[1], "repeat-gap") && parse_number(argv[2], 10000, &v)) audio_config.repeat_gap_ms = (uint16_t)v;
-    else if (argc != 1) { error("usage: set repeats 1-10 | set lead-in MS | set repeat-gap MS"); return; }
-    console_line("repeats %u, lead-in %u ms, repeat-gap %u ms", audio_config.repeats, audio_config.lead_in_ms,
-                 audio_config.repeat_gap_ms);
+    else if (argc == 3 && !strcmp(argv[1], "pace") && (!strcmp(argv[2], "module") || !strcmp(argv[2], "timer"))) audio_pace_timer = *argv[2] == 't';
+    else if (argc != 1) { error("usage: set repeats 1-10 | set lead-in MS | set repeat-gap MS | set pace module|timer"); return; }
+    console_line("repeats %u, lead-in %u ms, repeat-gap %u ms, pace %s", audio_config.repeats, audio_config.lead_in_ms,
+                 audio_config.repeat_gap_ms, audio_pace_timer ? "timer" : "module");
     ok();
+}
+
+/* ---- module ---- */
+
+static void cmd_module(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "restart")) {
+        if (call_status().active) error("a call is in progress");
+        else if (modem_restart()) ok();
+        else error("no module");
+        return;
+    }
+    if (argc != 1) { error("usage: module [restart]"); return; }
+    const pcm_stats_t p = audio_pcm_stats();
+    console_line("%s", modem_info.state);
+    if (modem_info.model[0]) console_line("%s, firmware %s", modem_info.model, modem_info.firmware);
+    if (modem_info.network[0]) console_line("network %s, signal %d dBm at start-up", modem_info.network, modem_info.signal_dbm);
+    if (modem_info.tries >= 0) console_line("PIN tries left: %d", modem_info.tries);
+    console_line("AT port %s, audio port %s, paced by the %s", modem_config.at_path, modem_config.pcm_path,
+                 audio_pace_timer ? "clock" : "module");
+    if (p.ms) console_line("last audio: %u bytes in, %u out, %u ms, %u bytes/s in, longest gap %u ms", (unsigned)p.bytes_in,
+                           (unsigned)p.bytes_out, (unsigned)p.ms, (unsigned)((uint64_t)p.bytes_in * 1000u / p.ms), (unsigned)p.longest_gap_ms);
+    ok();
+}
+
+static void cmd_pin(int argc, char **argv)
+{
+    const bool force = argc == 3 && !strcmp(argv[2], "force");
+    if ((argc != 2 && !force) || !modem_pin_valid(argv[1])) { error("usage: pin 1234 (4 to 8 digits)"); return; }
+    switch (modem_pin(argv[1], force)) {
+    case PIN_NOT_NEEDED: error("the SIM is not waiting for a PIN"); break;
+    case PIN_LAST_TRY:   error("only one try is left, then the SIM is locked. If you are sure: pin 1234 force"); break;
+    default:             ok(); break;                        /* the result comes as a [module] line */
+    }
+}
+
+static void cmd_at(int argc, char **argv)
+{
+    static char text[112];
+    size_t n = 0;
+    if (argc == 3 && !strcmp(argv[1], "log") && (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
+        modem_log_console = argv[2][1] == 'n';
+        ok();
+        return;
+    }
+    if (argc < 2) { error("usage: at log on|off | at AT+CSQ"); return; }
+    if (strncasecmp(argv[1], "at", 2)) n = (size_t)snprintf(text, sizeof text, "AT");
+    for (int i = 1; i < argc; i++) n += (size_t)snprintf(text + n, sizeof text - n, "%s%s", i > 1 ? " " : "", argv[i]);
+    if (!strncasecmp(text, "AT+CPIN=", 8)) { error("use 'pin 1234', which watches the number of tries"); return; }
+    if (!strncasecmp(text, "ATD", 3)) { error("use 'call'"); return; }
+    event_t e = { .type = EV_RAW, .text = text };
+    switch (call_request(&e)) {
+    case REPLY_OK:        ok(); break;
+    case REPLY_ERROR:     error("the module refused it"); break;
+    case REPLY_SILENT:    error("no answer"); break;
+    case REPLY_NO_MODULE: console_line("ERROR: the module is not ready: %s", call_status().state); break;
+    default:              error("a call is in progress"); break;
+    }
 }
 
 /* ---- clips ---- */
@@ -519,7 +580,10 @@ static const struct { const char *name, *args, *help; void (*fn)(int, char **); 
     { "call",    "AREA ZONE ALARM", "call and say three clips, e.g. call 1 2 1", cmd_call },
     { "hangup",  "",               "end the call", cmd_hangup },
     { "status",  "",               "what the device is doing", cmd_status },
-    { "set",     "[name value]",   "repeats, lead-in, repeat-gap", cmd_set },
+    { "set",     "[name value]",   "repeats, lead-in, repeat-gap, pace", cmd_set },
+    { "module",  "[restart]",      "SIM, network, signal and audio of the module", cmd_module },
+    { "pin",     "1234",           "unlock the SIM", cmd_pin },
+    { "at",      "AT+CSQ | log on", "send an AT command, or show all AT traffic", cmd_at },
     { "list",    "",               "all voice clips, with a CRC check", cmd_list },
     { "verify",  "[full]",         "compare the clips with the manifest; full reads all audio", cmd_verify },
     { "rm",      "zone 4",            "delete a clip", cmd_rm },
@@ -614,7 +678,8 @@ static void offer_paths(completion_t *c, bool folders_only)
 
 void shell_complete(const char *line, completion_t *c)
 {
-    static const char *const settings[] = { "repeats", "lead-in", "repeat-gap" };
+    static const char *const settings[] = { "repeats", "lead-in", "repeat-gap", "pace" };
+    static const char *const paces[] = { "module", "timer" };
     static const char *const timings[] = { "typical", "worst", "off" };
     static char copy[160];
     char *argv[MAX_ARGS + 1], *save = NULL;
@@ -645,6 +710,9 @@ void shell_complete(const char *line, completion_t *c)
         if (argc == 1) offer(c, "full", "full", "", ' ');
     } else if (!strcmp(cmd, "set")) {
         if (argc == 1) offer_words(c, settings, sizeof settings / sizeof *settings);
+        else if (!strcmp(argv[1], "pace") && argc == 2) offer_words(c, paces, 2);
+    } else if (!strcmp(cmd, "module")) {
+        if (argc == 1) offer(c, "restart", "restart", "", ' ');
     } else if (!strcmp(cmd, "sim")) {
         if (argc == 1) offer_words(c, sim_names, sim_name_count);
         else if (!strcmp(argv[1], "timing") && argc == 2) offer_words(c, timings, sizeof timings / sizeof *timings);

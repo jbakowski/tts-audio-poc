@@ -9,3 +9,5 @@ gsm_device
 gsm_device_san
 calls/
 __pycache__/
+module.conf
+module.log

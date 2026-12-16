@@ -63,17 +63,41 @@ the generated clip with the same number and are never overwritten. Areas and zon
 **In a running simulator:** run `make tts` (or `make library.lfs` for your own recordings) in another terminal, then type
 `sim sync`. Only changed clips are uploaded, also while the device is in use (see "Updates" below). As soon as `clips/` has one clip, the placeholders are no longer used.
 
+## A real module instead of the simulated phone
+
+The device only sees two serial ports, so a SIMCom module on USB can take the place of `tools/phone.py`. Then it calls a
+real phone. **Not tried with a real module yet.**
+
+    make module-check                                   # finds the ports; shows firmware, SIM, network, audio support
+    cp module.conf.example module.conf && chmod 600 module.conf     # ports, PIN, phone number
+    make module
+    gsm:/> call 1 2 1 +48123456789
+
+- **Firmware:** audio over USB on the A7602E-H needs SIMCom's custom firmware. Public documents for this module do not
+  mention it. The commands in `module.conf.example` come from their note for the SIM7600; change them if yours differ.
+- **SIM PIN:** put it in `module.conf`, or type `pin 1234` when asked. The stored PIN is only sent while all three tries are
+  left, so a wrong one costs one try, however often you restart. It never appears on screen or in the log, and git ignores
+  `module.conf`.
+- **Access:** your user needs the group `uucp` on Arch, or `dialout` on Debian and Ubuntu. Stop ModemManager, which may take
+  the ports.
+- **When something goes wrong:** `module` shows the state and the audio rate of the last call, `at log on` shows all AT
+  traffic, and `at AT+CSQ` sends a command. `module.log` keeps everything with times.
+- **No sound and the call ends after 2 seconds:** the module sends no audio, so nothing sets the pace. Try `set pace timer`.
+- Numbers shorter than six digits are refused, so that no test calls an emergency number.
+
 ## UART commands
 
 | Command | Purpose |
 |---|---|
 | `call AREA ZONE ALARM [number]`, `hangup`, `status` | Calls |
-| `set repeats N`, `set lead-in MS`, `set repeat-gap MS` | How messages are played |
+| `set repeats N`, `set lead-in MS`, `set repeat-gap MS`, `set pace module\|timer` | How messages are played |
 | `list`, `rm area 4` | Voice clips; `list` checks every CRC |
 | `verify`, `verify full` | Compares the clips with the manifest; `full` also reads all audio |
 | `ls`, `cd`, `pwd`, `tree`, `df` | Walk the filesystem |
 | `cat FILE`, `cat zone 1` | Reads a file: text, the manifest as a list, or a clip's text and header |
 | `info area 1`, `info FILE`, `hexdump FILE [offset] [length]` | Header only; raw bytes |
+| `module`, `module restart`, `pin 1234` | State of the module; start it again; unlock the SIM |
+| `at AT+CSQ`, `at log on` | Send an AT command; show all AT traffic |
 | `stats` | Tasks, flash operations, heap |
 | `sim help` | Simulator-only tricks, below |
 
@@ -133,7 +157,7 @@ runs in the background.
 |---|---|---|
 | usb | 5 | PCM ring to module, one byte out for each byte in |
 | decoder | 4 | littlefs to ADPCM to PCM ring |
-| call, modem | 3 | Call state machine; AT port |
+| call, modem | 3 | Call state machine; AT port, SIM, network |
 | shell | 2 | UART commands |
 | upload | 1 | Check at start-up, background updates |
 

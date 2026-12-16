@@ -76,7 +76,7 @@ test: gsm_poc gsm_device test_core
 test-san: gsm_device_san
 	GSM_DEVICE=gsm_device_san $(PYTHON) tests/test_device.py
 
-.PHONY: all FORCE inspect tts voices samples test test-san listen sim clean
+.PHONY: all FORCE module module-check inspect tts voices samples test test-san listen sim clean
 
 # Telephone bandwidth only (300-3400 Hz at 8 kHz). Real calls also apply a speech codec such as AMR.
 listen: message.wav
@@ -85,6 +85,13 @@ listen: message.wav
 # The interactive simulator: device and phone side by side.
 sim: gsm_device library.lfs
 	@tools/sim.sh library.lfs
+
+# The device with a real module on USB, instead of the simulated phone. Settings: module.conf.example
+module: gsm_device library.lfs
+	@test -f module.conf || { echo "First: cp module.conf.example module.conf && chmod 600 module.conf, then make module-check"; exit 1; }
+	@./gsm_device --fs library.lfs --module module.conf
+module-check:
+	@$(PYTHON) tools/module_check.py
 
 # Removes everything that can be built again. clips/ and the call recordings in calls/ stay.
 clean:

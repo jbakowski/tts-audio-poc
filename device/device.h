@@ -1,7 +1,7 @@
 /* Simulated device: one Linux process running FreeRTOS tasks, as the firmware would.
  *
  *   shell (2)   UART commands                upload (1)  background clip upload
- *   call  (3)   call state machine           modem (3)   AT port, reconnects the module
+ *   call  (3)   call state machine           modem (3)   AT port, SIM, network
  *   decoder (4) flash -> ADPCM -> PCM ring   usb (5)     PCM ring -> module, at its pace
  *
  * Tasks are interrupted by signals, possibly inside libc. So tasks never use malloc or stdio:
@@ -79,6 +79,9 @@ void storage_set_report(void);
 /* ---- audio.c ---- */
 typedef struct { uint32_t underrun_ms, missing, buffered_ms, lowest_buffer_ms; bool read_failed; } audio_stats_t;
 extern player_config_t audio_config;
+typedef struct { uint32_t bytes_in, bytes_out, ms, longest_gap_ms; } pcm_stats_t;   /* of the last call */
+extern volatile bool audio_pace_timer;           /* send by the clock, for a module that sends no audio */
+pcm_stats_t audio_pcm_stats(void);
 void audio_init(void);
 void audio_prepare(uint32_t call, const uint16_t ids[PLAYER_CLIPS]);     /* answers with EV_PREPARED */
 void audio_stream(bool on);                                              /* EV_PLAYED when the message is over */
@@ -87,7 +90,7 @@ audio_stats_t audio_stats(void);
 
 /* ---- call.c ---- */
 typedef enum {
-    EV_START, EV_HANGUP, EV_PREPARED, EV_PLAYED, EV_PCM_LOST, EV_MODULE_UP, EV_MODULE_DOWN,
+    EV_START, EV_HANGUP, EV_RAW, EV_PREPARED, EV_PLAYED, EV_PCM_LOST, EV_MODULE_UP, EV_MODULE_DOWN,
     EV_AT_OK, EV_AT_ERROR, EV_ANSWERED, EV_REMOTE_END, EV_BUSY
 } event_type_t;
 typedef struct {
@@ -98,12 +101,13 @@ typedef struct {
     char labels[PLAYER_CLIPS][CLIP_LABEL_SIZE];  /* EV_PREPARED: empty for a missing clip */
     uint16_t ids[PLAYER_CLIPS];
     char number[21];
+    const char *text;                            /* EV_RAW: an AT command from the shell */
     TaskHandle_t reply_to;
 } event_t;
-typedef enum { REPLY_OK = 1, REPLY_NO_MODULE, REPLY_BUSY, REPLY_NO_CALL } call_reply_t;
+typedef enum { REPLY_OK = 1, REPLY_NO_MODULE, REPLY_BUSY, REPLY_NO_CALL, REPLY_ERROR, REPLY_SILENT } call_reply_t;
 typedef struct {
     const char *state;
-    bool active, playing;
+    bool active, playing, starting;
     uint16_t ids[PLAYER_CLIPS];
     char number[21];
     uint32_t state_ms, made, played;
@@ -111,8 +115,32 @@ typedef struct {
 extern uint32_t call_ring_timeout_ms;
 void call_init(void);
 void call_post(const event_t *e);
-call_reply_t call_request(event_t *e);           /* EV_START or EV_HANGUP, from the shell */
+call_reply_t call_request(event_t *e);           /* EV_START, EV_HANGUP or EV_RAW, from the shell */
 call_status_t call_status(void);
+
+/* ---- modem.c: module start-up, SIM, network, AT traffic ---- */
+typedef struct {
+    char at_path[128], pcm_path[128], log_path[128];
+    char pin[9], number[21];                     /* default phone number */
+    char audio_format[48], audio_start[48], audio_stop[48];
+    bool real;                                   /* settings were given: this is not tools/phone.py */
+} modem_config_t;
+typedef struct {
+    const char *state;
+    char model[40], firmware[48], network[48];
+    int signal_dbm, tries;                       /* 0: unknown; PIN tries left, -1: unknown */
+} modem_info_t;
+typedef enum { PIN_SENT, PIN_NOT_NEEDED, PIN_LAST_TRY } pin_reply_t;
+extern modem_config_t modem_config;
+extern modem_info_t modem_info;
+extern volatile bool modem_log_console, modem_show_answers;
+void modem_load_config(const char *path);        /* before the scheduler starts */
+bool modem_pin_valid(const char *pin);
+void modem_init(void);
+void modem_send(const char *cmd);
+void modem_note(const char *mark, const char *text);
+pin_reply_t modem_pin(const char *pin, bool force);
+bool modem_restart(void);
 
 /* ---- sim.c: things only a simulator can do ---- */
 void sim_init(void);

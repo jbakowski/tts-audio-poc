@@ -332,7 +332,7 @@ void sim_command(int argc, char **argv)
         cmd_save(arg);
     } else if (!strcmp(sub, "wait")) {           /* for scripts */
         if (v) vTaskDelay(pdMS_TO_TICKS((uint32_t)v));
-        else while (call_status().active || uploading || checking || !strcmp(call_status().state, "starting module")) vTaskDelay(pdMS_TO_TICKS(20));
+        else while (call_status().active || uploading || checking || call_status().starting) vTaskDelay(pdMS_TO_TICKS(20));
         ok();
     } else if (!strcmp(sub, "exit")) {
         device_exit(0);

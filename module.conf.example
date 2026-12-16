@@ -1,0 +1,24 @@
+# Settings for a real SIMCom module. Copy to module.conf, which git ignores, and keep it private:
+#   cp module.conf.example module.conf && chmod 600 module.conf
+# Then: make module-check (finds the ports), and: make module
+
+at  = /dev/ttyUSB1              # AT commands
+pcm = /dev/ttyUSB4              # audio
+
+# SIM PIN. Sent by itself only while all 3 tries are left, so a wrong one costs a single try.
+# Leave it out to type it instead: pin 1234
+#pin = 1234
+
+# Called when 'call 1 2 1' gives no number.
+#number = +48123456789
+
+# All AT traffic with times, without PINs.
+log = module.log
+
+# Audio commands, as in SIMCom's note for the SIM7600. Change them if your firmware differs.
+audio_format = AT+CPCMFRM=1     # 16 kHz; leave empty to send nothing
+audio_start  = AT+CPCMREG=1
+audio_stop   = AT+CPCMREG=0
+
+# module: send one byte for each byte received. timer: by the clock, if the module sends no audio.
+pace = module

@@ -89,6 +89,13 @@ ap.add_argument("--player", help="audio player command that reads raw 16 kHz 16-
 ap.add_argument("--clock-percent", type=float, default=0.0, help="module clock error")
 ap.add_argument("--buffer-ms", type=int, default=200, help="module transmit buffer")
 ap.add_argument("--drop-byte-at", type=int, default=-1, help="lose one byte at this position of each call")
+ap.add_argument("--pin", help="the SIM asks for this PIN")
+ap.add_argument("--pin-tries", type=int, default=3)
+ap.add_argument("--no-spic", action="store_true", help="the module cannot say how many tries are left")
+ap.add_argument("--no-sim", action="store_true")
+ap.add_argument("--search", type=float, default=0, metavar="S", help="seconds until the network is found")
+ap.add_argument("--no-usb-audio", action="store_true", help="firmware without AT+CPCMREG")
+ap.add_argument("--silent-pcm", action="store_true", help="send no audio from the phone, so nothing sets the pace")
 a = ap.parse_args()
 
 at, _s1 = port(a.at)
@@ -111,6 +118,8 @@ since = next_tick = last_bell = None
 txbuf, heard = bytearray(), bytearray()
 playing = False
 gaps = trailing = lost = received = 0
+echo, unlocked, tries = True, not a.pin, a.pin_tries
+started = time.monotonic()
 
 
 def to_device(text):
@@ -159,10 +168,52 @@ def remote_end(why):
     to_device("BUSY" if was == "ringing" else "VOICE CALL: END: 000004")
 
 
+def sim_command(cmd):
+    """SIM, network and identity, with answers as in the A76XX AT command manual. Returns False if it is none of these."""
+    global echo, unlocked, tries
+    ready = unlocked and not a.no_sim
+    registered = ready and time.monotonic() - started >= a.search
+    answers = {"AT+CMEE=2": [], "AT+CGMM": ["A7602E-H"], "AT+CGMR": ["+CGMR: SIMULATED"],
+               "AT+CSQ": ["+CSQ: 20,99"], "AT+CREG?": [f"+CREG: 0,{1 if registered else 2}"],
+               "AT+CEREG?": [f"+CEREG: 0,{1 if registered else 2}"],
+               "AT+COPS?": ['+COPS: 0,0,"Simulated",7'] if registered else ["+COPS: 0"]}
+    if cmd in ("ATE0", "ATE1"):
+        echo = cmd == "ATE1"
+        to_device("OK")
+    elif cmd == "AT+CPCMREG=?":
+        to_device("ERROR" if a.no_usb_audio else "+CPCMREG: (0-1)\r\n\r\nOK")
+    elif cmd == "AT+SPIC" and not a.no_spic and not a.no_sim:
+        to_device(f"+SPIC: {tries},10,0,10\r\n\r\nOK")
+    elif cmd.startswith("AT+CPIN") and a.no_sim:
+        to_device("+CME ERROR: SIM not inserted")
+    elif cmd == "AT+CPIN?":
+        to_device(f"+CPIN: {'READY' if unlocked else 'SIM PIN' if tries > 0 else 'SIM PUK'}\r\n\r\nOK")
+    elif cmd.startswith("AT+CPIN="):
+        if unlocked or tries <= 0:
+            to_device("+CME ERROR: operation not allowed")
+        elif cmd[8:] == a.pin:
+            unlocked, tries = True, 3
+            to_device("OK")
+            to_device("+CPIN: READY")
+        else:
+            tries -= 1
+            say(f"Wrong SIM PIN, {tries} tries left")
+            to_device("+CME ERROR: incorrect password")
+    elif cmd in answers:
+        to_device("\r\n".join(answers[cmd] + ["", "OK"]).strip())
+    else:
+        return False
+    return True
+
+
 def command(cmd):
     global state, since, next_tick, last_bell
+    if echo:
+        os.write(at, cmd.encode() + b"\r")
+    if sim_command(cmd):
+        return
     if cmd.startswith("ATD"):
-        if state != "idle":
+        if state != "idle" or not unlocked:
             return to_device("ERROR")
         to_device("OK")
         state, since, last_bell = "ringing", time.monotonic(), 0
@@ -172,6 +223,8 @@ def command(cmd):
             end_call("hung up by the device")
             to_device("VOICE CALL: END: 000000")
         to_device("OK")
+    elif cmd.startswith("AT+CPCM") and a.no_usb_audio:
+        to_device("ERROR")
     elif cmd == "AT+CPCMREG=1" and state == "active":
         next_tick = time.monotonic()
         to_device("OK")
@@ -204,7 +257,7 @@ while True:
     line += read(at)
     while b"\r" in line:
         cmd, line = line.split(b"\r", 1)
-        command(cmd.strip().decode(errors="replace"))
+        command(cmd.strip().decode(errors="replace").upper())
 
     if state == "ringing":
         if keys and t - last_bell > 2:
@@ -231,7 +284,8 @@ while True:
     while next_tick is not None and t >= next_tick:
         next_tick += period
         try:
-            os.write(pcm, bytes(FRAME))     # the person on the phone says nothing
+            if not a.silent_pcm:
+                os.write(pcm, bytes(FRAME)) # the person on the phone says nothing
         except BlockingIOError:
             pass
         playing = playing or len(txbuf) >= 2 * FRAME

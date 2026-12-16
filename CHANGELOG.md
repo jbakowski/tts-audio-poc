@@ -4,6 +4,14 @@ Newest first, for the `littlefs` branch. The design doc is kept outside this rep
 
 ## 2026-12-16
 
+### Real SIMCom module
+
+- `make module` runs the device with a module on USB instead of the simulated phone. Ports, PIN, phone number and audio
+  commands are in `module.conf`. `make module-check` finds the ports and reports firmware, SIM, network and audio support.
+- Start-up now checks the SIM, its PIN and the network. A wrong stored PIN costs one try at most.
+- New commands `module`, `pin` and `at`, a log of all AT traffic without PINs, and `set pace timer` for a module that sends no
+  audio. `tools/phone.py` can ask for a PIN and take time to find a network.
+
 ### Manifest and updates (design doc 1.3)
 
 - `88a1df5` `cat` in the simulator: text files, the manifest as a list, a clip's text and header. `make inspect` shows

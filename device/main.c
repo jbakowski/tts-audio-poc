@@ -53,6 +53,7 @@ static void usage(void)
           "  --uart pty       use a pseudo-terminal as the UART instead of this terminal\n"
           "  --plain          no prompt, echo or line editing (automatic when stdin is not a terminal)\n"
           "  --timing MODE    flash speed: typical (default), worst or off\n"
+          "  --module FILE    settings for a real module: ports, SIM PIN, phone number (module.conf.example)\n"
           "  --at PATH        module AT port (default /tmp/gsm_at)\n"
           "  --pcm PATH       module PCM port (default /tmp/gsm_pcm)\n"
           "  --ring-timeout S give up when nobody answers (default 60)\n", stderr);
@@ -61,8 +62,8 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
-    io_config_t io = { "/tmp/gsm_at", "/tmp/gsm_pcm", false };
-    const char *image = NULL, *timing = "typical";
+    io_config_t io = { NULL, NULL, false };
+    const char *image = NULL, *timing = "typical", *at_path = NULL, *pcm_path = NULL;
     bool plain = false;
 
     device_argv = argv;
@@ -74,12 +75,17 @@ int main(int argc, char **argv)
         if (!strcmp(a, "--fs")) image = v;
         else if (!strcmp(a, "--uart") && !strcmp(v, "pty")) io.uart_pty = true;
         else if (!strcmp(a, "--timing")) timing = v;
-        else if (!strcmp(a, "--at")) io.at_path = v;
-        else if (!strcmp(a, "--pcm")) io.pcm_path = v;
+        else if (!strcmp(a, "--module")) { modem_config.real = true; modem_load_config(v); }
+        else if (!strcmp(a, "--at")) at_path = v;
+        else if (!strcmp(a, "--pcm")) pcm_path = v;
         else if (!strcmp(a, "--ring-timeout") && atoi(v) > 0) call_ring_timeout_ms = (uint32_t)atoi(v) * 1000u;
         else usage();
     }
     if (!image) usage();
+    if (at_path) snprintf(modem_config.at_path, sizeof modem_config.at_path, "%s", at_path);
+    if (pcm_path) snprintf(modem_config.pcm_path, sizeof modem_config.pcm_path, "%s", pcm_path);
+    io.at_path = modem_config.at_path;
+    io.pcm_path = modem_config.pcm_path;
 
     /* A simulated reboot is an exec of this program, which inherits a blocked signal mask. */
     sigset_t none;
@@ -96,6 +102,7 @@ int main(int argc, char **argv)
     console_init(plain);
     audio_init();
     call_init();
+    modem_init();
     sim_init();
     if (!sim_set_timing(timing)) die("--timing must be typical, worst or off");
     storage_boot_report();

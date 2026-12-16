@@ -12,6 +12,8 @@ static SemaphoreHandle_t player_mutex;           /* player_start/stop against th
 static QueueHandle_t commands;
 static volatile bool streaming;
 static volatile uint32_t current_call, lowest_buffer_ms;
+volatile bool audio_pace_timer;
+static volatile pcm_stats_t pcm;
 
 void player_lock(void) { taskENTER_CRITICAL(); }
 void player_unlock(void) { taskEXIT_CRITICAL(); }
@@ -88,20 +90,26 @@ static void usb_task(void *arg)
 {
     static uint8_t rx[2048], tx[2048];
     size_t owed = 0;
-    uint32_t last_rx = 0;
+    uint32_t last_rx = 0, started = 0, paid = 0;
     bool was_streaming = false, reported = false;
     (void)arg;
     for (;;) {
         /* Always drain incoming audio. It also sets the pace: one byte out for each byte in. */
         const size_t n = xStreamBufferReceive(pcm_rx, rx, sizeof rx, pdMS_TO_TICKS(20));
         if (!streaming) { was_streaming = false; continue; }
-        if (!was_streaming) { was_streaming = true; reported = false; owed = 0; last_rx = uptime_ms(); }
-        if (n) last_rx = uptime_ms();
-        else if (!reported && uptime_ms() - last_rx > 2000u) {
+        if (!was_streaming) { was_streaming = true; reported = false; owed = paid = 0; started = last_rx = uptime_ms(); pcm = (pcm_stats_t){ 0, 0, 0, 0 }; }
+        const uint32_t now = uptime_ms();
+        if (n) {
+            if (pcm.bytes_in && now - last_rx > pcm.longest_gap_ms) pcm.longest_gap_ms = now - last_rx;
+            pcm.bytes_in += (uint32_t)n;
+            last_rx = now;
+        } else if (!reported && !audio_pace_timer && uptime_ms() - last_rx > 2000u) {
             reported = true;
             call_post(&(event_t){ .type = EV_PCM_LOST, .call = current_call });
         }
-        owed += n;
+        pcm.ms = now - started;
+        if (audio_pace_timer) { owed += pcm.ms * 32u - paid; paid = pcm.ms * 32u; }
+        else owed += n;
         const size_t len = (owed < sizeof tx ? owed : sizeof tx) & ~(size_t)1;       /* whole samples */
         if (len == 0) continue;
 
@@ -117,12 +125,17 @@ static void usb_task(void *arg)
         xSemaphoreGive(player_mutex);
         if (!still) continue;
         owed -= len;
-        (void)pcm_write(tx, len);
+        if (pcm_write(tx, len)) pcm.bytes_out += (uint32_t)len;
         if (finished && !reported) {             /* silence keeps flowing until the call task stops it */
             reported = true;
             call_post(&(event_t){ .type = EV_PLAYED, .call = current_call });
         }
     }
+}
+
+pcm_stats_t audio_pcm_stats(void)
+{
+    return (pcm_stats_t){ pcm.bytes_in, pcm.bytes_out, pcm.ms, pcm.longest_gap_ms };
 }
 
 void audio_init(void)
