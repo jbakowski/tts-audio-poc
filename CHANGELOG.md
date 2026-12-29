@@ -2,6 +2,10 @@
 
 Newest first, for the `littlefs` branch. The design doc is kept outside this repo; its matching version is in brackets.
 
+## 2026-12-29
+
+- The project is now open source under 0BSD, see `LICENSE`. FreeRTOS and littlefs in `third_party/` keep their own licenses.
+
 ## 2026-12-16
 
 ### Real SIMCom module

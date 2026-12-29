@@ -237,3 +237,11 @@ These must match between `src/clip_store.h` and `tools/pack.py`. Both check the 
 - No heap is used (`LFS_NO_MALLOC`). Allocate `player_t` (12.0 kB), `clip_store_t` (1.7 kB) and a `manifest_reader_t`
   (0.4 kB) for each task that reads the manifest statically. Those are
   64-bit PC sizes; they will be slightly smaller on the STM32.
+
+## License
+
+[0BSD](LICENSE): use, change, sell and share it for any purpose, without credit. No warranty.
+
+This does not cover `third_party/`, which keeps its own licenses: FreeRTOS is [MIT](third_party/FreeRTOS-Kernel/LICENSE.md),
+littlefs is [BSD-3-Clause](third_party/littlefs/LICENSE.md). Include both notices when you distribute the firmware or
+other builds that contain them.
